@@ -352,6 +352,15 @@ impl PillChrome {
                     f64::from(f32::from(b.size.height)) * s,
                 ]
             });
+            // Hyprland gives a notification-typed pop-up no clicks (`hyprland::PILL_TITLE`):
+            // retype it once its rules keep it from taking the keyboard.
+            if linux::session() == linux::Session::Hyprland
+                && linux::hyprland::ensure_window_rules()
+            {
+                x11::set_class(id);
+                x11::set_title(id, linux::hyprland::PILL_TITLE);
+                x11::set_window_type(id, "_NET_WM_WINDOW_TYPE_NORMAL");
+            }
             x11::float(id, rect);
         }
         Self { id }

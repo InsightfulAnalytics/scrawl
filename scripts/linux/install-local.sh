@@ -23,12 +23,30 @@ fi
 release="$root/target/release"
 [[ -x "$release/scrawl" ]] || { echo "No $release/scrawl; build it first" >&2; exit 1; }
 
+# Whether a library calls CBLAS (transcribe.cpp's cblas_sgemm) that none of the libraries it
+# names provides. Arch's netlib `blas` has no CBLAS: libtranscribe names only libblas.so.3, and
+# the app died without a word at the transcribe step of every capture. libcblas.so.3 fills it.
+needs_cblas() {
+  [[ "$(basename "$1")" == .libtranscribe.so* ]] || return 1
+  nm -D --undefined-only "$1" 2>/dev/null | grep ' cblas_sgemm$' >/dev/null || return 1
+  local dep
+  while read -r dep; do
+    [[ -f "$dep" ]] && nm -D --defined-only "$dep" 2>/dev/null | grep ' cblas_sgemm$' >/dev/null && return 1
+  done < <(ldd "$1" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 }')
+  if ! ldconfig -p | grep 'libcblas\.so\.3 ' >/dev/null; then
+    echo "warning: $(basename "$1") needs CBLAS; install cblas (pacman -S cblas)" >&2
+    return 1
+  fi
+  command -v patchelf >/dev/null || { echo "warning: install patchelf to link $(basename "$1") to libcblas" >&2; return 1; }
+}
+
 mkdir -p "$lib" "$bin" "$apps" "$icons"
 # Copy then rename: the running app holds the old files open, and a rename leaves them be.
 for file in "$release/scrawl" "$release"/*.so*; do
   [[ -f "$file" ]] || continue
   name="$(basename "$file")"
   cp -f "$file" "$lib/.$name.new"
+  needs_cblas "$lib/.$name.new" && patchelf --add-needed libcblas.so.3 "$lib/.$name.new"
   mv -f "$lib/.$name.new" "$lib/$name"
 done
 ln -sfn "$lib/scrawl" "$bin/scrawl"

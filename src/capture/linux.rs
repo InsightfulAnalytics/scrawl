@@ -1119,10 +1119,16 @@ fn run_key_poller(telemetry: Arc<SharedCaptureTelemetry>) {
             mods.shift && !mods.super_key && !mods.ctrl && !mods.alt && !await_shift_release;
         // Wayland: XWayland only sees the pointer over X11 windows, so the overlay takes it
         // while ⇧ is held (`linux::overlay::take_pointer`).
-        if from_devices() && pure_shift != pointer_taken {
-            linux::overlay::take_pointer(pure_shift);
+        // Without them (⇧ seen over X11 apps only), an overlay hidden between strokes still
+        // has to show while one is drawn.
+        if pure_shift != pointer_taken {
+            if from_devices() {
+                linux::overlay::take_pointer(pure_shift);
+                stale_pointer = pure_shift.then(linux::cursor_position).flatten();
+            } else {
+                linux::overlay::show_while_drawing(pure_shift);
+            }
             pointer_taken = pure_shift;
-            stale_pointer = pure_shift.then(linux::cursor_position).flatten();
         }
 
         let Some((x, y)) = linux::cursor_position() else {
