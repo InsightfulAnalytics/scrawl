@@ -742,6 +742,8 @@ pub struct ScrawlCoordinator {
     /// The Completed island's lead text for a local capture sent to a session ("Sent to …"),
     /// instead of "Copied".
     completed_note: Option<String>,
+    /// ⌥⇧V came while the newest capture was being built: paste it when it's ready.
+    paste_when_built: bool,
     /// A smart-routed capture waiting out its undo window before it's sent; ✕ or Paste on the
     /// Completed island cancels it.
     pending_send: Option<PathBuf>,
@@ -836,6 +838,7 @@ impl ScrawlCoordinator {
             iphone: None,
             completed_dir: None,
             completed_note: None,
+            paste_when_built: false,
             pending_send: None,
             routing: None,
             route_chips: Vec::new(),
@@ -1377,15 +1380,28 @@ impl ScrawlCoordinator {
         let _ = self.telemetry.finish_session();
         match rec.source {
             CaptureSource::Screen { session, audio, .. } => {
-                let _ = session.stop();
-                if let Some(audio) = audio {
-                    let _ = audio.stop();
+                // Stopping waits for the movie to be finished (seconds for a long one, longer
+                // on a stalled stream) only to delete it: do it off the UI thread.
+                let dir = rec.bundle_dir;
+                let spawned = std::thread::Builder::new()
+                    .name("scrawl-discard".into())
+                    .spawn(move || {
+                        let _ = session.stop();
+                        if let Some(audio) = audio {
+                            let _ = audio.stop();
+                        }
+                        let _ = std::fs::remove_dir_all(dir);
+                    });
+                if let Err(error) = spawned {
+                    scrawl_log(format!("discard: no thread to stop the recording: {error}"));
                 }
             }
-            CaptureSource::Phone(session) => session.cancel(),
-            CaptureSource::Lab => return Some((rec.target, rec._metal_overlay)),
+            CaptureSource::Phone(session) => {
+                session.cancel();
+                let _ = std::fs::remove_dir_all(rec.bundle_dir);
+            }
+            CaptureSource::Lab => {}
         }
-        let _ = std::fs::remove_dir_all(rec.bundle_dir);
         Some((rec.target, rec._metal_overlay))
     }
 
@@ -2796,6 +2812,12 @@ impl ScrawlCoordinator {
     }
 
     pub fn cancel_recording(&mut self, cx: &mut Context<Self>) {
+        if !self.is_recording() && self.is_processing() {
+            // Finished already: the capture is being built and nothing is left to cancel.
+            // Dismissing "Processing…" here would let a new recording start under it.
+            scrawl_log("cancel_recording ignored: the capture is being built");
+            return;
+        }
         self.playback.take();
         scrawl_log("cancel_recording invoked");
         self.discard_recording();
@@ -2937,18 +2959,33 @@ impl ScrawlCoordinator {
                 .update(cx, |coord, cx| {
                     let (finalized, duration_ms) = result;
                     let mut routed = None;
-                    coord.completed_dir = None;
+                    let paste_when_built = std::mem::take(&mut coord.paste_when_built);
+                    // Another capture started (or its picker opened) while this one was built:
+                    // the island and the clipboard are that one's now.
+                    let newer = coord.is_recording() || coord.is_selecting();
+                    if !newer {
+                        coord.completed_dir = None;
+                    }
                     let (dir, bundle, _) = match finalized {
                         Ok(capture) => capture,
                         Err(error) => {
                             scrawl_log(format!("Capture failed: {error:#}"));
                             platform::notify_capture_failed(&error.to_string());
                             remove_failed_bundle(&failed_dir);
-                            coord.set_island_phase(IslandPhase::Dismissing);
+                            if !newer {
+                                coord.set_island_phase(IslandPhase::Dismissing);
+                            }
                             cx.notify();
                             return None;
                         }
                     };
+                    if newer {
+                        scrawl_log(format!(
+                            "built {} while a newer capture is under way; not copied",
+                            dir.display()
+                        ));
+                        return None;
+                    }
                     let frame_count = bundle.keyframes.len();
                     let _ = crate::handoff::copy_bundle_to_clipboard(&dir);
                     coord.completed_dir = Some(dir.clone());
@@ -2964,6 +3001,10 @@ impl ScrawlCoordinator {
                         duration_ms,
                         inbox_count: 0,
                     });
+                    if paste_when_built {
+                        // ⌥⇧V pressed while this was built: paste this one, not the one before.
+                        coord.paste_latest(cx);
+                    }
                     cx.notify();
                     routed
                 })
@@ -3617,7 +3658,14 @@ impl Render for HudPillWindow {
                             slot.child(div().absolute().left(px(0.0)).top(px(0.0)).child(group))
                         })
                         .child(traced(
-                            self.recording_trail(chips, has_iphone, &in_alphas, true),
+                            // Finish morphs the capsule away over 55 ms with these still drawn;
+                            // a click then must not reach a recording that has ended.
+                            self.recording_trail(
+                                chips,
+                                has_iphone,
+                                &in_alphas,
+                                matches!(phase, IslandPhase::Recording),
+                            ),
                             trail_keys(chips, has_iphone, &in_alphas, ""),
                         ))
                 })
@@ -5539,7 +5587,12 @@ pub fn run_app(
                         loop_coord.update(cx, |coord, cx| match ev {
                             LiveOverlayEvent::CaptureShortcut => coord.press_shortcut(cx),
                             LiveOverlayEvent::PasteLatestShortcut => {
-                                if !coord.is_recording() && !coord.is_selecting() {
+                                if coord.is_processing() && !coord.is_recording() {
+                                    // The newest capture is still being built: paste it once
+                                    // it's ready (`latest` would be the one before it).
+                                    scrawl_log("⌥⇧V while building: pasting once it's ready");
+                                    coord.paste_when_built = true;
+                                } else if !coord.is_recording() && !coord.is_selecting() {
                                     coord.paste_latest(cx);
                                 }
                             }
@@ -5563,6 +5616,18 @@ pub fn run_app(
                                 let frame_count = bundle.keyframes.len();
                                 let duration_ms = bundle.duration_ms;
                                 let inbox_count = coord.add_to_inbox(&dir, &bundle);
+                                if coord.is_recording()
+                                    || coord.is_selecting()
+                                    || coord.is_processing()
+                                {
+                                    // Don't take the capsule from a capture under way; the
+                                    // import waits in the inbox for ⌥⇧V.
+                                    scrawl_log(format!(
+                                        "ingested {} during a capture; left in the inbox",
+                                        dir.display()
+                                    ));
+                                    return;
+                                }
                                 coord.completed_dir = Some(dir.clone());
                                 coord.route_chips.clear();
                                 coord.set_review_bundle((dir, *bundle), status);

@@ -522,20 +522,33 @@ pub fn ensure_window_rules() -> bool {
 /// Counts ScreenCast requests, so a closer left over from an earlier one stops looking.
 static SHARE_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The portal's children when Scrawl's latest request started: another app's share dialog,
+/// which Scrawl's request waits behind and must never close.
+static OTHERS_DIALOGS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
 /// A ScreenCast request is starting: any dialog from here on is its own.
 pub fn share_request_started() {
+    *OTHERS_DIALOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = portal_children();
     SHARE_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// Closes the share dialog a cancelled ScreenCast request left open. Hyprland's portal runs its
 /// picker as a child process and waits for the answer; closing the session doesn't end the
 /// picker, so the dialog would stay over every workspace of its display with nothing listening.
-/// The portal handles one request at a time, so while Scrawl's is pending the picker is
-/// Scrawl's. When the two presses come close together the picker opens after the cancel, so
+/// The portal handles one request at a time, so a picker that wasn't up when Scrawl's request
+/// started is Scrawl's; one that was belongs to another app, which Scrawl's waits behind, and is
+/// left alone. When the two presses come close together the picker opens after the cancel, so
 /// this looks for it for two seconds, or until the next request starts.
 pub fn close_share_dialog() {
     use std::sync::atomic::Ordering;
     let request = SHARE_REQUESTS.load(Ordering::Acquire);
+    // Read now, before a new request can replace it with a list holding this one's dialog.
+    let others = OTHERS_DIALOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let _ = std::thread::Builder::new()
         .name("scrawl-hyprland-share-dialog".into())
         .spawn(move || {
@@ -546,7 +559,10 @@ pub fn close_share_dialog() {
                 if attempt > 0 && SHARE_REQUESTS.load(Ordering::Acquire) != request {
                     return;
                 }
-                let pickers = portal_children();
+                let pickers: Vec<i32> = portal_children()
+                    .into_iter()
+                    .filter(|pid| !others.contains(pid))
+                    .collect();
                 if !pickers.is_empty() {
                     for pid in &pickers {
                         unsafe { libc::kill(*pid, libc::SIGTERM) };
