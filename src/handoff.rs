@@ -466,7 +466,7 @@ fn opencode_binary() -> Result<PathBuf> {
     bail!("Could not find opencode2; set OPENCODE_BIN or add it to PATH")
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     #[serde(default)]
@@ -646,11 +646,40 @@ pub fn default_config_path() -> PathBuf {
 }
 
 pub fn load_config_from(path: &Path) -> Config {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .map(config_from_value)
-        .unwrap_or_default()
+    /// The last config each path held that read as JSON.
+    static LAST_GOOD: std::sync::Mutex<Vec<(PathBuf, Config)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(bytes) = fs::read(path) else {
+        return Config::default();
+    };
+    let mut last_good = LAST_GOOD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) => {
+            let config = config_from_value(value);
+            last_good.retain(|(known, _)| known != path);
+            last_good.push((path.to_path_buf(), config.clone()));
+            config
+        }
+        // A typo while the file is being edited by hand must not put every setting back to its
+        // default (sending on, the captures folder, experiments): keep what it last said.
+        Err(error) => {
+            let kept = last_good
+                .iter()
+                .find(|(known, _)| known == path)
+                .map(|(_, config)| config.clone());
+            log_config_once(format!(
+                "{}: invalid JSON ({error}); {} until it's fixed",
+                path.display(),
+                if kept.is_some() {
+                    "keeping the settings it last held"
+                } else {
+                    "using the default settings"
+                }
+            ));
+            kept.unwrap_or_default()
+        }
+    }
 }
 
 /// The config in `value`. A key whose value doesn't fit (`"autoSend": "maybe"`) is dropped and
@@ -785,8 +814,26 @@ fn write_config(path: &Path, config: &serde_json::Value) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("Could not write {}", path.display()))
 }
 
+/// The ingest token, from config.json. Once read it is remembered, so a typo in the file later
+/// doesn't close every ingest and `/sdk.js` connection unanswered until it's fixed.
 pub fn ensure_ingest_token() -> Result<String> {
-    ensure_ingest_token_in(&default_config_path())
+    static KNOWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut known = KNOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match ensure_ingest_token_in(&default_config_path()) {
+        Ok(token) => {
+            *known = Some(token.clone());
+            Ok(token)
+        }
+        Err(error) => match known.as_ref() {
+            Some(token) => {
+                log_config_once(format!("{error:#}; keeping the ingest token it last held"));
+                Ok(token.clone())
+            }
+            None => Err(error),
+        },
+    }
 }
 
 /// `routing.apps` from config.json, `~` expanded. Tests see none.
@@ -1996,6 +2043,22 @@ mod tests {
             let mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn a_typo_keeps_the_settings_the_file_last_held() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        // Never read whole: a broken file gives the defaults.
+        fs::write(&path, br#"{"autoSend":false,"#).unwrap();
+        assert_eq!(load_config_from(&path), Config::default());
+        fs::write(&path, br#"{"autoSend":false}"#).unwrap();
+        assert_eq!(load_config_from(&path).auto_send, Some(false));
+        // Half edited: what it last said stands, rather than sending turning back on.
+        fs::write(&path, br#"{"autoSend":false,"#).unwrap();
+        assert_eq!(load_config_from(&path).auto_send, Some(false));
+        fs::write(&path, br#"{"autoSend":true}"#).unwrap();
+        assert_eq!(load_config_from(&path).auto_send, Some(true));
     }
 
     #[test]
