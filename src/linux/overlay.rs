@@ -154,6 +154,15 @@ fn hides_between_strokes() -> bool {
     super::wayland_session() && (super::kde() || super::session() == super::Session::Hyprland)
 }
 
+/// Shows an overlay that hides between strokes while one is drawn, without taking the pointer
+/// (⇧ read from the X server, over X11 apps).
+pub fn show_while_drawing(show: bool) {
+    let id = OVERLAY.load(Ordering::Acquire);
+    if id != 0 && HIDE_BETWEEN_STROKES.load(Ordering::Acquire) {
+        x11::set_visible(id, show);
+    }
+}
+
 /// Lets the overlay take the pointer (`true`), so XWayland reports where it is, or lets every
 /// click through again.
 pub fn take_pointer(take: bool) {
