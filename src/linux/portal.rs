@@ -25,6 +25,8 @@ pub struct Stream {
     fd: Option<OwnedFd>,
     /// Where the stream sits on the screen (global pixels) and its size, when known.
     pub rect: Option<[f64; 4]>,
+    /// The output the portal says it shares (its `mapping_id`, an output name like `DP-1`).
+    output: Option<String>,
     stop: Option<flume::Sender<()>>,
 }
 
@@ -121,23 +123,20 @@ fn hyprland_source(target: &TargetInfo, rect: [f64; 4], stopping: &AtomicBool) -
         .as_ref()
         .map_or_else(|| "screencast".to_owned(), |m| display_token_key(m.rect));
     let mut session = portal_screencast_keyed(false, &key, stopping)?;
-    // Where the shared display is. Hyprland's portal reports every display at (0, 0), so it's
-    // found by its size, the display Scrawl asked for first; with no size either, it's assumed
-    // to be the one asked for.
-    session.rect = match session.rect {
-        Some([x, y, sw, sh]) if x == 0.0 && y == 0.0 => {
-            let same =
-                |m: &super::Monitor| (m.rect[2] - sw).abs() < 1.0 && (m.rect[3] - sh).abs() < 1.0;
-            monitor
-                .clone()
-                .filter(|m| same(m))
-                .or_else(|| super::monitors().into_iter().find(|m| same(m)))
-                .map(|m| m.rect)
-                .or(session.rect)
-        }
-        Some(rect) => Some(rect),
-        None => monitor.as_ref().map(|m| m.rect),
-    };
+    let named = session.output.as_deref().and_then(|name| {
+        super::x11::randr_monitors()
+            .into_iter()
+            .find(|(output, _)| output == name)
+            .map(|(_, rect)| rect)
+    });
+    let displays: Vec<[f64; 4]> = super::monitors().iter().map(|m| m.rect).collect();
+    session.rect = shared_display(
+        session.rect,
+        named,
+        monitor.as_ref().map(|m| m.rect),
+        &displays,
+        super::hyprland::rect_to_root,
+    );
     if let (Some(shared), Some(asked)) = (session.rect, monitor.as_ref())
         && ((shared[0] - asked.rect[0]).abs() >= 1.0 || (shared[1] - asked.rect[1]).abs() >= 1.0)
     {
@@ -159,6 +158,35 @@ fn hyprland_source(target: &TargetInfo, rect: [f64; 4], stopping: &AtomicBool) -
         _ => None,
     };
     Ok(Source::PipeWire { session, crop })
+}
+
+/// Where the display Hyprland's portal shared is, in root pixels. xdg-desktop-portal-hyprland
+/// (1.4) reports every stream at (0, 0) but names its output (`mapping_id`), and XWayland's
+/// RandR monitors carry the same names, so a named output (`named`, its root rect) settles it.
+/// A position other than (0, 0) would be in Hyprland's layout, which differs from the root
+/// window's, so it's moved into root pixels (`to_root`). Otherwise the display is found by its
+/// size, the one asked for first; with no size either, it's assumed to be the one asked for.
+fn shared_display(
+    reported: Option<[f64; 4]>,
+    named: Option<[f64; 4]>,
+    asked: Option<[f64; 4]>,
+    displays: &[[f64; 4]],
+    to_root: impl Fn([f64; 4]) -> [f64; 4],
+) -> Option<[f64; 4]> {
+    if named.is_some() {
+        return named;
+    }
+    match reported {
+        Some([x, y, sw, sh]) if x == 0.0 && y == 0.0 => {
+            let same = |r: &[f64; 4]| (r[2] - sw).abs() < 1.0 && (r[3] - sh).abs() < 1.0;
+            asked
+                .filter(same)
+                .or_else(|| displays.iter().copied().find(same))
+                .or(reported)
+        }
+        Some(rect) => Some(to_root(rect)),
+        None => asked,
+    }
 }
 
 // MARK: GNOME's screencast
@@ -234,6 +262,7 @@ fn mutter_area(rect: [f64; 4]) -> Result<Stream> {
         node,
         fd: None,
         rect: Some(rect),
+        output: None,
         stop: Some(stop_tx),
     })
 }
@@ -273,16 +302,46 @@ fn portal_answer(error: ashpd::Error) -> anyhow::Error {
 }
 
 fn save_token(key: &str, token: Option<&str>) {
+    // One read, change and write at a time: the portal threads and the recording both save.
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = state_path();
     let mut value: serde_json::Value = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| serde_json::json!({}));
     value[key] = token.map_or(serde_json::Value::Null, |t| t.into());
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Err(error) = write_private(&path, value.to_string().as_bytes()) {
+        scrawl_log(format!("portal: could not save {}: {error}", path.display()));
     }
-    let _ = std::fs::write(&path, value.to_string());
+}
+
+/// Writes `path` whole or not at all: a temporary file beside it (owner-only, since restore
+/// tokens let a desktop skip its sharing dialog) renamed over it. Writing in place would leave
+/// an empty or half-written `portal.json` if Scrawl died midway, and every saved choice with it.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // A leftover from a copy that died midway could have other permissions: start afresh.
+    let _ = std::fs::remove_file(&temp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// A display (or a window, `window`) through the ScreenCast portal. The first time, the
@@ -307,7 +366,8 @@ fn portal_screencast_keyed(window: bool, key: &str, stopping: &AtomicBool) -> Re
     if super::hyprland::active() {
         super::hyprland::share_request_started();
     }
-    let (ready_tx, ready_rx) = flume::bounded::<Result<(u32, OwnedFd, Option<[f64; 4]>)>>(1);
+    type Shared = (u32, OwnedFd, Option<[f64; 4]>, Option<String>);
+    let (ready_tx, ready_rx) = flume::bounded::<Result<Shared>>(1);
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
     std::thread::Builder::new()
         .name("scrawl-portal-screencast".into())
@@ -355,16 +415,17 @@ fn portal_screencast_keyed(window: bool, key: &str, stopping: &AtomicBool) -> Re
                             }
                             _ => None,
                         };
+                        let output = stream.mapping_id().map(str::to_owned);
                         let node = stream.pipe_wire_node_id();
                         let fd = proxy.open_pipe_wire_remote(&session).await?;
-                        anyhow::Ok((node, fd, rect))
+                        anyhow::Ok((node, fd, rect, output))
                     };
                     let cancelled = async {
                         let _ = stop_rx.recv_async().await;
                         bail!("Screen sharing was cancelled")
                     };
                     match futures_lite::future::race(request, cancelled).await {
-                        Ok((node, fd, rect)) => anyhow::Ok((proxy, session, node, fd, rect)),
+                        Ok(shared) => anyhow::Ok((proxy, session, shared)),
                         Err(error) => {
                             let _ = session.close().await;
                             Err(error)
@@ -372,8 +433,8 @@ fn portal_screencast_keyed(window: bool, key: &str, stopping: &AtomicBool) -> Re
                     }
                 };
                 match run.await {
-                    Ok((_proxy, session, node, fd, rect)) => {
-                        let _ = ready_tx.send(Ok((node, fd, rect)));
+                    Ok((_proxy, session, shared)) => {
+                        let _ = ready_tx.send(Ok(shared));
                         let _ = stop_rx.recv_async().await;
                         let _ = session.close().await;
                     }
@@ -385,7 +446,7 @@ fn portal_screencast_keyed(window: bool, key: &str, stopping: &AtomicBool) -> Re
         })?;
     // The first time the desktop asks which display, so wait for the person to choose.
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let (node, fd, rect) = loop {
+    let (node, fd, rect, output) = loop {
         if stopping.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
             let _ = stop_tx.try_send(());
             // Hyprland's portal leaves its dialog up when the session closes.
@@ -411,6 +472,7 @@ fn portal_screencast_keyed(window: bool, key: &str, stopping: &AtomicBool) -> Re
         node,
         fd: Some(fd),
         rect,
+        output,
         stop: Some(stop_tx),
     })
 }
@@ -609,14 +671,29 @@ pub fn send_paste(shift: bool) -> Result<()> {
         let proxy = RemoteDesktop::new().await?;
         let session = proxy.create_session().await?;
         let token = saved_token("remote-desktop");
-        proxy
+        // As with screen sharing, the call going through says nothing about the answer: a
+        // desktop that asks here and is told no ends the session, and `Start` would fail on it.
+        let selected = proxy
             .select_devices(
                 &session,
                 DeviceType::Keyboard.into(),
                 token.as_deref(),
                 PersistMode::ExplicitlyRevoked,
             )
-            .await?;
+            .await?
+            .response();
+        if let Err(error) = selected {
+            let _ = session.close().await;
+            if matches!(
+                error,
+                ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
+            ) {
+                // A no to this dialog says nothing about the saved choice: keep it.
+                bail!("Pasting was cancelled: the desktop wasn't allowed to type for Scrawl");
+            }
+            save_token("remote-desktop", None);
+            return Err(anyhow::Error::new(error).context("The remote-control dialog failed"));
+        }
         let started = proxy.start(&session, None).await?.response();
         let started = match started {
             Ok(started) => started,
@@ -677,6 +754,41 @@ mod tests {
         assert_eq!(crop_within([0.0, 0.0, 100.0, 100.0], display), Some([0, 0, 2, 100]));
         assert_eq!(crop_within([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 0.0, 0.0]), None);
         assert_eq!(display_token_key(display), "screencast@2560,0,2560x1080");
+    }
+
+    #[test]
+    fn the_shared_display_is_placed_in_root_pixels() {
+        // Hyprland's layout has DVI-I-1 at (2560, 0); XWayland's root window has it at (0, 0).
+        let (wide, tall) = ([2560.0, 0.0, 2560.0, 1080.0], [0.0, 0.0, 2560.0, 1440.0]);
+        let displays = [tall, wide];
+        let to_root = |r: [f64; 4]| {
+            if r[0] >= 2560.0 { [r[0] - 2560.0, r[1], r[2], r[3]] } else { [r[0] + 2560.0, 0.0, r[2], r[3]] }
+        };
+        let at_origin = Some([0.0, 0.0, 2560.0, 1440.0]);
+        // The output the portal names wins over the (0, 0) it reports.
+        assert_eq!(shared_display(at_origin, Some(wide), Some(tall), &displays, to_root), Some(wide));
+        // A real position is a layout one, moved into root pixels.
+        let layout = Some([2560.0, 0.0, 2560.0, 1440.0]);
+        assert_eq!(shared_display(layout, None, Some(tall), &displays, to_root), Some(tall));
+        // (0, 0) and no name: found by its size, the display asked for first.
+        assert_eq!(shared_display(at_origin, None, Some(wide), &displays, to_root), Some(tall));
+        assert_eq!(shared_display(None, None, Some(wide), &displays, to_root), Some(wide));
+    }
+
+    #[test]
+    fn restore_tokens_are_written_whole_and_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("scrawl-portal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("portal.json");
+        std::fs::write(&path, "{}").unwrap();
+        write_private(&path, br#"{"screencast":"t"}"#).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"screencast":"t"}"#);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // Nothing is left beside it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

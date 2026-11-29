@@ -384,24 +384,120 @@ fn shortcut_command(name: &str) -> String {
     )
 }
 
-/// The Lua that swaps Scrawl's previous binds for `binds`. The combos Scrawl bound are kept in
-/// a Lua global, so a second Scrawl or a rebind removes exactly those.
-fn bind_lua(binds: &[(String, String)]) -> String {
-    let mut lua = String::from(
-        "scrawl_binds = scrawl_binds or {}\n\
-         for _, keys in ipairs(scrawl_binds) do pcall(hl.unbind, keys) end\n\
-         scrawl_binds = {}\n",
+/// How Scrawl's binds are described in Hyprland (`Scrawl: record`), which is how they're told
+/// apart from the person's own in `binds`: every Lua bind there has the same dispatcher.
+const BIND_DESCRIPTION: &str = "Scrawl: ";
+
+/// One of Hyprland's binds, as its `binds` reply describes it.
+#[derive(Deserialize)]
+struct BindInfo {
+    #[serde(default)]
+    modmask: u32,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    submap: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    mouse: bool,
+}
+
+/// A modifier mask and key from Hyprland written the way `key_combo` writes them, or `None`
+/// for modifiers Scrawl never binds (Caps Lock, Mod2 and the like).
+fn combo_for_modmask(modmask: u32, key: &str) -> Option<String> {
+    const SHIFT: u32 = 1;
+    const CTRL: u32 = 1 << 2;
+    const ALT: u32 = 1 << 3;
+    const SUPER: u32 = 1 << 6;
+    if key.is_empty() || modmask & !(SHIFT | CTRL | ALT | SUPER) != 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = [(SUPER, "SUPER"), (CTRL, "CTRL"), (ALT, "ALT"), (SHIFT, "SHIFT")]
+        .into_iter()
+        .filter(|(bit, _)| modmask & bit != 0)
+        .map(|(_, name)| name.to_owned())
+        .collect();
+    parts.push(key.to_ascii_uppercase());
+    Some(parts.join(" + "))
+}
+
+/// The combos something other than Scrawl binds outside a submap (the person's config, an
+/// Omarchy default), written as `key_combo` writes them.
+fn combos_bound_by_others(binds: &[BindInfo]) -> std::collections::BTreeSet<String> {
+    binds
+        .iter()
+        .filter(|b| b.submap.is_empty() && !b.mouse && !b.description.starts_with(BIND_DESCRIPTION))
+        .filter_map(|b| combo_for_modmask(b.modmask, &b.key))
+        .collect()
+}
+
+/// The Lua that swaps Scrawl's previous binds for `binds`. What Scrawl bound is kept in a Lua
+/// global, so a second Scrawl or a rebind removes exactly those. `hl.unbind` removes every bind
+/// on a combo, the person's own too, so it's used only on a combo nobody else binds (`taken`
+/// lists the rest); on one they do, Scrawl's old bind (the object `hl.bind` returned) is only
+/// switched off. Scrawl before this kept bare combos in the list, which are unbound as before.
+fn bind_lua(binds: &[(String, String)], taken: &std::collections::BTreeSet<String>) -> String {
+    let taken = taken
+        .iter()
+        .map(|combo| format!("[{}] = true", lua_string(combo)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // `tostring` is the one safe question for a bind object whose bind has gone (a reload, an
+    // unbind): Hyprland 0.56's other methods would follow its dangling pointer.
+    let mut lua = format!(
+        "scrawl_binds = scrawl_binds or {{}}\n\
+         local taken = {{ {taken} }}\n\
+         for _, b in ipairs(scrawl_binds) do\n\
+         local keys = type(b) == \"table\" and b.keys or b\n\
+         if not taken[keys] then pcall(hl.unbind, keys)\n\
+         elseif type(b) == \"table\" and tostring(b.bind) ~= \"HL.Keybind(expired)\" then pcall(function() b.bind:set_enabled(false) end) end\n\
+         end\n\
+         scrawl_binds = {{}}\n",
     );
     for (name, combo) in binds {
         let combo = lua_string(combo);
         let command = lua_string(&shortcut_command(name));
         lua.push_str(&format!(
-            "hl.bind({combo}, hl.dsp.exec_cmd({command}), {{ description = {desc} }})\n\
-             table.insert(scrawl_binds, {combo})\n",
-            desc = lua_string(&format!("Scrawl: {name}")),
+            "table.insert(scrawl_binds, {{ keys = {combo}, bind = hl.bind({combo}, hl.dsp.exec_cmd({command}), {{ description = {desc} }}) }})\n",
+            desc = lua_string(&format!("{BIND_DESCRIPTION}{name}")),
         ));
     }
     lua
+}
+
+/// The combos the person's config already binds when Scrawl last looked, so a skipped
+/// shortcut is logged when that changes, not on every config reload.
+static SKIPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Binds what of `wanted` the person's config leaves free, after removing what Scrawl bound
+/// before. A combo their config binds already is left to it: both binds would run otherwise.
+fn apply_binds(wanted: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    let taken = match json::<Vec<BindInfo>>("binds") {
+        Ok(binds) => combos_bound_by_others(&binds),
+        Err(error) => {
+            scrawl_log(format!("hyprland: could not list binds: {error:#}"));
+            Default::default()
+        }
+    };
+    let (kept, skipped): (Vec<_>, Vec<_>) = wanted
+        .iter()
+        .cloned()
+        .partition(|(_, combo)| !taken.contains(combo));
+    let skipped_combos: Vec<String> = skipped.iter().map(|(_, combo)| combo.clone()).collect();
+    let mut last = SKIPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last != skipped_combos {
+        for (name, combo) in &skipped {
+            scrawl_log(format!(
+                "hyprland: {combo} is bound in Hyprland's config already, so Scrawl's {name} \
+                 shortcut isn't bound; choose another in Settings or free it in the config"
+            ));
+        }
+        *last = skipped_combos;
+    }
+    drop(last);
+    eval(&bind_lua(&kept, &taken))?;
+    Ok(kept)
 }
 
 /// Binds `binds` (name → combo; an empty combo is left unbound) in Hyprland, each running
@@ -416,8 +512,9 @@ pub fn bind(binds: &[(&str, String)]) -> Result<()> {
     // Held across the eval, so a config reload's rebind (`follow_events`) can't run between
     // it and storing the binds, and put the old ones back after the new.
     let mut held = BINDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    eval(&bind_lua(&binds))?;
-    scrawl_log(format!("hyprland: bound {binds:?}"));
+    let bound = apply_binds(&binds)?;
+    scrawl_log(format!("hyprland: bound {bound:?}"));
+    // All that was asked for, so a combo the config frees later is bound after its reload.
     *held = binds;
     drop(held);
     watch_reloads();
@@ -468,7 +565,7 @@ fn follow_events() -> Result<()> {
             // Held across the eval, as in `bind`.
             let binds = BINDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !binds.is_empty()
-                && let Err(error) = eval(&bind_lua(&binds))
+                && let Err(error) = apply_binds(&binds)
             {
                 scrawl_log(format!("hyprland: rebinding after a reload: {error:#}"));
             }
@@ -662,10 +759,31 @@ mod tests {
 
     #[test]
     fn rebinding_removes_what_scrawl_bound_before() {
-        let lua = bind_lua(&[("record".into(), "ALT + SHIFT + S".into())]);
-        assert!(lua.contains("pcall(hl.unbind, keys)"));
-        assert!(lua.contains(r#"hl.bind("ALT + SHIFT + S""#));
+        let taken = ["SUPER + RETURN".to_owned()].into_iter().collect();
+        let lua = bind_lua(&[("record".into(), "ALT + SHIFT + S".into())], &taken);
+        assert!(lua.contains("if not taken[keys] then pcall(hl.unbind, keys)"));
+        assert!(lua.contains(r#"local taken = { ["SUPER + RETURN"] = true }"#));
+        assert!(lua.contains(r#"keys = "ALT + SHIFT + S", bind = hl.bind("ALT + SHIFT + S""#));
         assert!(lua.contains("shortcut record"));
+    }
+
+    #[test]
+    fn combos_the_config_binds_are_told_from_scrawls_own() {
+        let binds: Vec<BindInfo> = serde_json::from_str(
+            r#"[{"modmask":9,"key":"S","submap":"","description":"Scrawl: record","mouse":false},
+                {"modmask":64,"key":"Return","submap":"","description":"Terminal","mouse":false},
+                {"modmask":13,"key":"v","submap":"","description":"","mouse":false},
+                {"modmask":9,"key":"P","submap":"resize","description":"","mouse":false},
+                {"modmask":64,"key":"mouse:272","submap":"","description":"","mouse":true},
+                {"modmask":2,"key":"X","submap":"","description":"","mouse":false}]"#,
+        )
+        .unwrap();
+        let taken: Vec<String> = combos_bound_by_others(&binds).into_iter().collect();
+        assert_eq!(taken, ["CTRL + ALT + SHIFT + V", "SUPER + RETURN"]);
+        assert_eq!(
+            combo_for_modmask(9, "s").as_deref(),
+            Some(key_combo(CARBON_OPTION_KEY | CARBON_SHIFT_KEY, "s").as_str())
+        );
     }
 
     #[test]

@@ -1070,6 +1070,18 @@ impl IngestConfig {
             .clone()
             .unwrap_or_else(crate::handoff::default_captures_dir)
     }
+
+    /// Where pending deliveries may be, read again on each retry pass: the configured folder as
+    /// it is now, and the built-in one, which takes captures while a chosen drive is missing.
+    fn retry_dirs(&self) -> Vec<PathBuf> {
+        match &self.captures {
+            Some(dir) => vec![dir.clone()],
+            None => vec![
+                crate::handoff::default_captures_dir(),
+                crate::handoff::builtin_captures_dir(),
+            ],
+        }
+    }
 }
 
 /// The steps of an ingest that reach outside the process, swappable in tests so they never
@@ -1190,7 +1202,7 @@ pub fn format_setup_link(
 
 /// Starts Scrawl's background ScrawlKit ingest inside the GUI app: an HTTP server on
 /// `127.0.0.1:47777` (`serve_http`), and a cabled-iPhone `devicectl` watcher. Each recording becomes a `.scrawl` bundle, lands on the clipboard
-/// and is queued into the OpenCode session matching the app.
+/// and is queued into the OpenCode session its timeline names (`ingest_target`).
 pub fn start_ingest_server(ui_sender: flume::Sender<LiveOverlayEvent>) {
     if let Err(err) = crate::handoff::ensure_ingest_token() {
         scrawl_log(format!("ingest token setup failed: {err:#}"));
@@ -1246,7 +1258,8 @@ fn serve_http(port: u16, config: IngestConfig) -> Result<()> {
     crate::web::set_serving();
     // Only the process that owns the port retries deliveries, so two never race over a bundle.
     if config.route_opencode {
-        crate::delivery::spawn_retries(config.captures_dir(), config.hooks.forward, mark_sent);
+        let dirs = config.clone();
+        crate::delivery::spawn_retries(move || dirs.retry_dirs(), config.hooks.forward, mark_sent);
     }
     let connections = crate::ingest_http::Connections::default();
     for stream in listener.incoming().flatten() {
@@ -1295,24 +1308,99 @@ enum IngestState {
     Done(Delivery),
 }
 
-/// Recordings taken in, by `recordedAt`, so one that arrives over both HTTP and USB (or twice
+/// Recordings taken in (`ingest_key`), so one that arrives over both HTTP and USB (or twice
 /// over HTTP, to the LAN and Tailscale addresses) is built once and every copy hears how it
-/// went. A recording whose bundle failed to build is forgotten so it can be sent again.
-static INGESTED: Mutex<BTreeMap<String, IngestState>> = Mutex::new(BTreeMap::new());
+/// went. A recording whose bundle failed to build is forgotten so it can be sent again, and
+/// finished ones are forgotten after `INGESTED_KEEP` or past `INGESTED_MAX` (`Ingested::prune`).
+static INGESTED: Mutex<Ingested> = Mutex::new(Ingested(BTreeMap::new()));
 static INGEST_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
-fn ingested() -> std::sync::MutexGuard<'static, BTreeMap<String, IngestState>> {
+/// How long a finished recording is remembered for copies of it, and how many are.
+const INGESTED_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
+const INGESTED_MAX: usize = 256;
+
+/// Each recording's state and when it last changed.
+struct Ingested(BTreeMap<String, (IngestState, Instant)>);
+
+impl Ingested {
+    fn get(&self, key: &str) -> Option<&IngestState> {
+        self.0.get(key).map(|(state, _)| state)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    fn insert(&mut self, key: String, state: IngestState) {
+        self.0.insert(key, (state, Instant::now()));
+        self.prune(Instant::now());
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    /// Forgets finished recordings older than `INGESTED_KEEP`, then the oldest finished ones
+    /// past `INGESTED_MAX`. One still processing is kept: its copies are waiting on it.
+    fn prune(&mut self, now: Instant) {
+        self.0.retain(|_, (state, at)| {
+            matches!(state, IngestState::Processing) || now.duration_since(*at) < INGESTED_KEEP
+        });
+        while self.0.len() > INGESTED_MAX {
+            let Some(oldest) = self
+                .0
+                .iter()
+                .filter(|(_, (state, _))| matches!(state, IngestState::Done(_)))
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.0.remove(&oldest);
+        }
+    }
+}
+
+fn ingested() -> std::sync::MutexGuard<'static, Ingested> {
     INGESTED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn ingest_key(timeline: &Timeline) -> String {
-    timeline
-        .recorded_at
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(crate::make_bundle_id)
+/// Identifies one recording across its copies: `recordedAt` plus a hash of the movie's size,
+/// first and last MiB, so two recordings that share a timestamp (or a phone that sends a fixed
+/// one) aren't taken for copies of each other. Without `recordedAt`, every upload is its own.
+fn ingest_key(timeline: &Timeline, movie: &Path) -> String {
+    let Some(recorded_at) = timeline.recorded_at.clone().filter(|s| !s.is_empty()) else {
+        return crate::make_bundle_id();
+    };
+    match movie_fingerprint(movie) {
+        Ok(hash) => format!("{recorded_at}#{hash}"),
+        Err(_) => recorded_at,
+    }
+}
+
+/// The keys only live as long as the process, so std's hasher (fixed keys) is enough.
+fn movie_fingerprint(movie: &Path) -> std::io::Result<String> {
+    use std::hash::Hasher as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const PART: u64 = 1024 * 1024;
+    let mut file = std::fs::File::open(movie)?;
+    let len = file.metadata()?.len();
+    let mut hasher = std::hash::DefaultHasher::new();
+    hasher.write_u64(len);
+    let mut part = Vec::with_capacity(PART as usize);
+    std::io::Read::by_ref(&mut file)
+        .take(PART)
+        .read_to_end(&mut part)?;
+    hasher.write(&part);
+    if len > PART {
+        file.seek(SeekFrom::Start(len.saturating_sub(PART).max(PART)))?;
+        part.clear();
+        file.take(PART).read_to_end(&mut part)?;
+        hasher.write(&part);
+    }
+    Ok(format!("{:016x}", hasher.finish()))
 }
 
 /// A retried delivery went through: later copies of that recording hear it was sent.
@@ -1360,7 +1448,7 @@ fn ingest_recording(
     config: &IngestConfig,
     wait: Duration,
 ) -> (Outcome, String) {
-    let key = ingest_key(timeline);
+    let key = ingest_key(timeline, &movie);
     let (session, title) = ingest_target(timeline, config);
     let fresh = {
         let mut map = ingested();
@@ -1431,17 +1519,35 @@ fn ingest_recording(
     (outcome, title)
 }
 
-/// The OpenCode session a recording goes to (if one resolves) and the name the phone shows.
+/// The OpenCode session a recording goes to and the name the phone shows. Only the timeline's
+/// own `session` (its configured destination) is sent to: without one the recording is saved
+/// to the inbox rather than sent to a session guessed from the app's name or recent activity
+/// (`AGENTS.md`, delivery recovery).
 fn ingest_target(timeline: &Timeline, config: &IngestConfig) -> (Option<String>, String) {
     if !config.route_opencode {
         return (None, "Mac".to_owned());
     }
+    let Some(session) = timeline
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        scrawl_log(
+            "ingest: the recording names no session (no destination recorded); saved, not sent",
+        );
+        return (None, "Mac".to_owned());
+    };
     let app = timeline.app.as_deref().or(timeline.bundle_id.as_deref());
-    match (config.hooks.resolve)(timeline.session.as_deref(), app) {
+    match (config.hooks.resolve)(Some(session), app) {
         Ok((id, title)) => (Some(id), title),
         Err(err) => {
-            scrawl_log(format!("ingest: no OpenCode session ({err:#})"));
-            (None, "Mac".to_owned())
+            // The destination is recorded, OpenCode just didn't answer: send to it anyway, so a
+            // failed send leaves `.deliver.json` and is retried.
+            scrawl_log(format!(
+                "ingest: couldn't look up session {session} ({err:#}); sending to it anyway"
+            ));
+            (Some(session.to_owned()), session.to_owned())
         }
     }
 }
@@ -1518,7 +1624,6 @@ fn handle_ingest_connection_with_token(
     expected_token: &str,
     config: &IngestConfig,
 ) -> Result<()> {
-    use std::io::Read;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -1561,13 +1666,32 @@ fn handle_ingest_connection_with_token(
         content_len > 4 && content_len <= 250 * 1024 * 1024,
         "Invalid payload length"
     );
-    let mut payload = vec![0_u8; content_len];
-    stream.read_exact(&mut payload)?;
+    // The token was checked from the header; the body still has to arrive in time.
+    let payload = crate::ingest_http::read_body(
+        &mut stream,
+        content_len,
+        crate::ingest_http::body_deadline(content_len),
+    )
+    .context("Could not read the upload")?;
 
     let json_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
     ensure!(4 + json_len < payload.len(), "Invalid framed payload");
     let json_bytes = &payload[4..4 + json_len];
-    let timeline: Timeline = serde_json::from_slice(json_bytes).unwrap_or_default();
+    // A timeline that doesn't parse is refused, not read as one without a destination.
+    let timeline: Timeline = match serde_json::from_slice(json_bytes) {
+        Ok(timeline) => timeline,
+        Err(err) => {
+            scrawl_log(format!(
+                "ingest http: refused an upload, invalid timeline ({err})"
+            ));
+            http_json(
+                &mut stream,
+                "400 Bad Request",
+                &serde_json::json!({"ok": false, "error": format!("Invalid timeline: {err}")}),
+            );
+            return Ok(());
+        }
+    };
     let staging = std::env::temp_dir().join(format!("scrawl-ingest-{}", crate::make_bundle_id()));
     // A new folder only this user can open: `create`, not `create_dir_all`, so a folder another
     // account made in the shared temp folder first (with links in it) is refused, not used.
@@ -1752,10 +1876,22 @@ fn poll_usb_app_containers(apps: &[String], config: &IngestConfig) -> Result<()>
                     let _ = std::fs::remove_dir_all(&staging);
                     continue;
                 }
-                let timeline: Timeline = std::fs::read(&local_json)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_default();
+                // A timeline that doesn't parse is an error, not one without a destination.
+                let timeline: Timeline = match std::fs::read(&local_json)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|b| Ok(serde_json::from_slice(&b)?))
+                {
+                    Ok(timeline) => timeline,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        let wait = usb_failed(&retry_key);
+                        scrawl_log(format!(
+                            "ingest usb {stem}: invalid timeline ({err:#}); trying again in {} s",
+                            wait.as_secs()
+                        ));
+                        continue;
+                    }
+                };
                 if !devicectl_copy(
                     &udid,
                     bundle_id,
@@ -2301,7 +2437,8 @@ mod tests {
     fn a_failed_build_answers_500_and_the_upload_can_be_sent_again() {
         let captures = temp_captures();
         let config = test_config(&captures, true);
-        let timeline = serde_json::json!({"recordedAt": "2026-10-18T10:00:00Z-bad"});
+        let timeline =
+            serde_json::json!({"recordedAt": "2026-10-18T10:00:00Z-bad", "session": "ses_up"});
         let (status, body) = post_ingest(&config, timeline.clone(), b"bad", None);
         assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
         assert_eq!(body["ok"], false);
@@ -2316,7 +2453,8 @@ mod tests {
     fn a_slow_build_answers_processing_and_a_copy_waits_for_the_real_outcome() {
         let captures = temp_captures();
         let config = test_config(&captures, true);
-        let timeline = serde_json::json!({"recordedAt": "2026-10-18T10:00:00Z-slow"});
+        let timeline =
+            serde_json::json!({"recordedAt": "2026-10-18T10:00:00Z-slow", "session": "ses_up"});
         let (status, body) = post_ingest(&config, timeline.clone(), b"slow", Some(0));
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(
@@ -2328,6 +2466,125 @@ mod tests {
         assert_eq!(body["state"], "sent");
         assert_eq!(bundles(&captures).len(), 1);
         std::fs::remove_dir_all(captures).unwrap();
+    }
+
+    /// Fails the test if anything is sent.
+    fn no_forward(_: &Path, session: &str) -> Result<()> {
+        panic!("sent to {session} with no destination recorded")
+    }
+
+    #[test]
+    fn a_recording_without_a_session_is_saved_not_sent_to_a_guess() {
+        let captures = temp_captures();
+        let mut config = test_config(&captures, true);
+        config.hooks.forward = no_forward;
+        let (status, body) = post_ingest(
+            &config,
+            serde_json::json!({"recordedAt": "2026-10-18T10:00:00Z-nosession", "app": "UpDown"}),
+            b"movie",
+            None,
+        );
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(body["state"], "saved");
+        assert_eq!(body["sessionTitle"], "Mac");
+        let bundle = bundles(&captures).pop().unwrap();
+        assert!(!bundle.join(crate::delivery::PENDING).exists());
+        std::fs::remove_dir_all(captures).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_timeline_is_refused_not_read_as_empty() {
+        use std::io::Read as _;
+        let captures = temp_captures();
+        let config = test_config(&captures, true);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_ingest_connection_with_token(stream, SECRET, &config).unwrap();
+        });
+        let json = br#"{"recordedAt": "x", "session": "#;
+        let mut payload = (json.len() as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(json);
+        payload.extend_from_slice(b"movie");
+        let mut request = format!(
+            "POST /ingest HTTP/1.1\r\nAuthorization: Bearer {SECRET}\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(&payload);
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.write_all(&request).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{response}"
+        );
+        assert!(bundles(&captures).is_empty());
+        std::fs::remove_dir_all(captures).unwrap();
+    }
+
+    fn unreachable_resolve(_: Option<&str>, _: Option<&str>) -> Result<(String, String)> {
+        anyhow::bail!("OpenCode API failed: connection refused")
+    }
+
+    #[test]
+    fn a_recorded_session_that_cannot_be_looked_up_is_still_queued_for_retry() {
+        let captures = temp_captures();
+        let mut config = test_config(&captures, true);
+        config.hooks.resolve = unreachable_resolve;
+        let (_, body) = post_ingest(
+            &config,
+            serde_json::json!({"recordedAt": "2026-10-18T10:00:00Z-down", "session": "ses_down"}),
+            b"movie",
+            None,
+        );
+        assert_eq!(body["state"], "queued");
+        let bundle = bundles(&captures).pop().unwrap();
+        let pending: crate::delivery::Pending =
+            serde_json::from_slice(&std::fs::read(bundle.join(crate::delivery::PENDING)).unwrap())
+                .unwrap();
+        assert_eq!(pending.session, "ses_down");
+        std::fs::remove_dir_all(captures).unwrap();
+    }
+
+    #[test]
+    fn ingest_keys_tell_recordings_apart_and_old_ones_are_forgotten() {
+        let dir = temp_captures();
+        let (one, two) = (dir.join("one.mp4"), dir.join("two.mp4"));
+        std::fs::write(&one, b"first movie").unwrap();
+        std::fs::write(&two, b"other movie").unwrap();
+        let timeline = Timeline {
+            recorded_at: Some("2026-10-18T10:00:00Z".into()),
+            ..Timeline::default()
+        };
+        assert_eq!(ingest_key(&timeline, &one), ingest_key(&timeline, &one));
+        assert_ne!(ingest_key(&timeline, &one), ingest_key(&timeline, &two));
+        assert!(ingest_key(&timeline, &one).starts_with("2026-10-18T10:00:00Z#"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let mut map = Ingested(BTreeMap::new());
+        let start = Instant::now();
+        for i in 0..INGESTED_MAX + 10 {
+            map.0.insert(
+                format!("done-{i:04}"),
+                (
+                    IngestState::Done(Delivery::Saved),
+                    start + Duration::from_millis(i as u64),
+                ),
+            );
+        }
+        map.0
+            .insert("building".into(), (IngestState::Processing, start));
+        map.prune(start + Duration::from_secs(1));
+        assert_eq!(map.0.len(), INGESTED_MAX);
+        assert!(map.contains_key("building"));
+        assert!(!map.contains_key("done-0000"));
+        assert!(map.contains_key(&format!("done-{:04}", INGESTED_MAX + 9)));
+        map.prune(start + INGESTED_KEEP + Duration::from_secs(60));
+        assert_eq!(map.0.keys().collect::<Vec<_>>(), vec!["building"]);
     }
 
     #[test]

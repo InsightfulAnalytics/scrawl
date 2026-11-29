@@ -14,7 +14,9 @@ pub fn open(target: &Path) -> Result<()> {
             continue;
         }
         // Detached: xdg-open can wait for the app it starts.
-        Command::new(program)
+        let mut command = Command::new(program);
+        super::restore_session_env(&mut command);
+        command
             .args(args)
             .arg(target)
             .stdin(Stdio::null())

@@ -765,7 +765,7 @@ impl CommandLineView {
             State::Unavailable => {
                 view.enabled = false;
                 view.caption = if cfg!(target_os = "linux") {
-                    "The command-line tool links to Scrawl's AppImage; run Scrawl from one."
+                    "The command-line tool links to an installed Scrawl (the AppImage or install-local.sh), not a development build."
                 } else {
                     "The command-line tool works in the installed Scrawl.app."
                 }
@@ -2744,7 +2744,7 @@ mod tests {
         assert_eq!(
             row.caption,
             if cfg!(target_os = "linux") {
-                "The command-line tool links to Scrawl's AppImage; run Scrawl from one."
+                "The command-line tool links to an installed Scrawl (the AppImage or install-local.sh), not a development build."
             } else {
                 "The command-line tool works in the installed Scrawl.app."
             }

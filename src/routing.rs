@@ -576,15 +576,17 @@ pub fn read_record(dir: &Path) -> Option<smart::Evidence> {
     serde_json::from_value(value.get("evidence")?.clone()).ok()
 }
 
-/// Writes `dest` into the bundle's `scrawl.json` and `summary.md`.
+/// Writes `dest` into the bundle's `scrawl.json` and `summary.md`, each whole. The manifest is
+/// read again under the bundle-rewrite lock, so a transcript written since `bundle` was loaded
+/// is kept (`bundle` is replaced by what was written); `bundle` is used as it is only when the
+/// folder has no readable manifest yet.
 pub fn record_destination(dir: &Path, bundle: &mut ScrawlBundle, dest: Destination) -> Result<()> {
+    let _rewrite = crate::handoff::lock_bundle_rewrites();
+    if let Ok((_, fresh)) = crate::handoff::load_bundle(dir) {
+        *bundle = fresh;
+    }
     bundle.destination = Some(dest);
-    std::fs::write(dir.join("scrawl.json"), serde_json::to_vec_pretty(bundle)?)?;
-    std::fs::write(
-        dir.join("summary.md"),
-        crate::sketch::summary_markdown(bundle, dir),
-    )?;
-    Ok(())
+    crate::handoff::write_bundle_text(dir, bundle, &crate::sketch::summary_markdown(bundle, dir))
 }
 
 #[cfg(test)]

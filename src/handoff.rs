@@ -784,7 +784,8 @@ fn read_config_for_update(path: &Path) -> Result<serde_json::Map<String, serde_j
 }
 
 /// Writes the config whole: a temporary file made `0600` from the start (it holds the ingest
-/// token), then renamed over `path`, so a reader never sees half a file.
+/// token), then renamed over `path`, so a reader never sees half a file. A `config.json` that is
+/// a symlink (dotfiles) is written through to the file it points at, and stays a link.
 fn write_config(path: &Path, config: &serde_json::Value) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -792,26 +793,87 @@ fn write_config(path: &Path, config: &serde_json::Value) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Could not create {}", parent.display()))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let target = link_target(path);
     let mut body = serde_json::to_vec_pretty(config)?;
     body.push(b'\n');
-    let _ = fs::remove_file(&tmp);
-    {
-        use std::io::Write as _;
+    write_replacing(&target, &body, Some(0o600))
+}
+
+/// The file a symlink at `path` ends up at (relative links resolve from the link's folder, and a
+/// chain is followed), else `path` itself.
+fn link_target(path: &Path) -> PathBuf {
+    let mut current = path.to_owned();
+    for _ in 0..40 {
+        if !fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            return current;
+        }
+        let Ok(to) = fs::read_link(&current) else {
+            return current;
+        };
+        current = match current.parent() {
+            Some(parent) if to.is_relative() => parent.join(to),
+            _ => to,
+        };
+    }
+    path.to_owned()
+}
+
+/// Writes `bytes` to `path` whole: a temporary file beside it, under a name no other writer (in
+/// this process or another) uses, synced and then renamed over `path`, so a reader or a crash
+/// never leaves half a file. `mode` is the file's Unix permissions from the moment it exists.
+pub fn write_replacing(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .with_context(|| format!("Could not write {}", path.display()))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.{}-{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| -> Result<()> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        {
+        if let Some(mode) = mode {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(mode);
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         let mut file = options
             .open(&tmp)
             .with_context(|| format!("Could not write {}", tmp.display()))?;
-        file.write_all(&body)?;
+        file.write_all(bytes)
+            .with_context(|| format!("Could not write {}", tmp.display()))?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path).with_context(|| format!("Could not write {}", path.display()))
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path).with_context(|| format!("Could not write {}", path.display()))
+    written
+}
+
+/// Held while a bundle's `scrawl.json` and `summary.md` are read, changed and written back, so
+/// two rewrites in this process (a late transcript, a routed destination) never drop each
+/// other's change. Reload the manifest after taking it.
+pub fn lock_bundle_rewrites() -> std::sync::MutexGuard<'static, ()> {
+    static REWRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    REWRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Writes a bundle's `summary.md` and then its `scrawl.json`, each whole (`write_replacing`).
+/// The manifest goes last: it is what marks a bundle finished (`latest` skips one without it).
+pub fn write_bundle_text(dir: &Path, bundle: &ScrawlBundle, summary: &str) -> Result<()> {
+    write_replacing(&dir.join("summary.md"), summary.as_bytes(), None)?;
+    let manifest = serde_json::to_vec_pretty(bundle).context("Could not encode scrawl.json")?;
+    write_replacing(&dir.join("scrawl.json"), &manifest, None)
 }
 
 /// The ingest token, from config.json. Once read it is remembered, so a typo in the file later
@@ -1327,10 +1389,12 @@ fn http_get(
         .min(timeout)
         .max(std::time::Duration::from_millis(1));
     let timeout = timeout.max(std::time::Duration::from_millis(1));
+    // One deadline for the whole exchange: a per-read timeout alone lets a server that trickles
+    // its answer run past the caller's budget (`routing::SESSIONS_BUDGET`).
+    let deadline = std::time::Instant::now() + timeout;
     let mut stream = std::net::TcpStream::connect_timeout(&address, connect)
         .with_context(|| format!("Could not reach server at http://{address}"))?;
     stream.set_write_timeout(Some(timeout))?;
-    stream.set_read_timeout(Some(timeout))?;
     let auth = match password {
         Some(password) if !password.contains(['\r', '\n']) => format!(
             "Authorization: Basic {}\r\n",
@@ -1344,14 +1408,29 @@ fn http_get(
         .write_all(request.as_bytes())
         .with_context(|| format!("Could not write to server at http://{address}"))?;
     let mut bytes = Vec::new();
-    stream
-        .take(SERVER_RESPONSE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("OpenCode at http://{address} didn't answer in time"))?;
-    ensure!(
-        bytes.len() as u64 <= SERVER_RESPONSE_LIMIT,
-        "OpenCode response too large"
-    );
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(
+            !left.is_zero(),
+            "OpenCode at http://{address} didn't answer in time"
+        );
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("OpenCode at http://{address} didn't answer in time")
+                });
+            }
+        }
+        ensure!(
+            bytes.len() as u64 <= SERVER_RESPONSE_LIMIT,
+            "OpenCode response too large"
+        );
+    }
     let split = bytes
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1364,8 +1443,18 @@ fn http_get(
         .context("Missing OpenCode HTTP status")?
         .parse()
         .context("Invalid OpenCode HTTP status")?;
-    let body = bytes[split + 4..].to_vec();
-    if let Some(length) = header
+    let mut body = bytes[split + 4..].to_vec();
+    let chunked = header
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .any(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        });
+    if chunked {
+        body = decode_chunked(&body)?;
+    } else if let Some(length) = header
         .lines()
         .filter_map(|line| line.split_once(':'))
         .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
@@ -1378,6 +1467,33 @@ fn http_get(
         "OpenCode API failed: HTTP {status}"
     );
     Ok(body)
+}
+
+/// A `Transfer-Encoding: chunked` body, decoded: hex sizes (extensions after `;` ignored), each
+/// chunk followed by CRLF, ending at the zero-size chunk (trailers ignored). A body cut short is
+/// an error.
+fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(raw.len());
+    loop {
+        let line_end = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .context("Incomplete OpenCode HTTP response")?;
+        let size_line = std::str::from_utf8(&raw[..line_end]).context("Invalid chunk size")?;
+        let size_text = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .with_context(|| format!("Invalid chunk size {size_text:?}"))?;
+        raw = &raw[line_end + 2..];
+        if size == 0 {
+            return Ok(body);
+        }
+        ensure!(
+            raw.len() >= size.saturating_add(2) && &raw[size..size + 2] == b"\r\n",
+            "Incomplete OpenCode HTTP response"
+        );
+        body.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
 }
 
 /// [`api_get`] for routing: talks HTTP directly to the local OpenCode server with a
@@ -1669,7 +1785,9 @@ pub fn extract_frames_range(
     let video = loaded
         .and_then(|bundle| bundle.video)
         .map_or_else(|| directory.join("recording.mp4"), |v| directory.join(v));
-    if video.is_file() && from_ms < to_ms {
+    // A range that ends before the movie starts has nothing in it to decode.
+    let (start_ms, length_ms) = movie_window(from_ms, to_ms, offset_ms);
+    if video.is_file() && from_ms < to_ms && length_ms > 0 {
         let output_dir = directory
             .join("zoom")
             .join(format!("range-{from_ms}-{to_ms}"));
@@ -1692,16 +1810,12 @@ pub fn extract_frames_range(
                     "-y",
                     "-ss",
                 ])
-                // The movie's clock starts `offset_ms` into the bundle's, as `movie_frames_at`.
-                .arg(format!(
-                    "{:.3}",
-                    from_ms.saturating_sub(offset_ms) as f64 / 1_000.0
-                ))
+                .arg(format!("{:.3}", start_ms as f64 / 1_000.0))
                 .args(["-threads", "1", "-filter_threads", "1"])
                 .arg("-i")
                 .arg(&video)
                 .arg("-t")
-                .arg(format!("{:.3}", (to_ms - from_ms) as f64 / 1_000.0))
+                .arg(format!("{:.3}", length_ms as f64 / 1_000.0))
                 .arg("-vf")
                 .arg(format!("fps={fps}"))
                 .args(["-threads", "1"])
@@ -1720,7 +1834,8 @@ pub fn extract_frames_range(
                     frames.push(path);
                 }
             }
-            frames.sort();
+            // By number, not name: ffmpeg's `%03d` grows past three digits after frame 999.
+            frames.sort_by_key(|path| frame_number(path));
             return Ok(frames);
         }
 
@@ -1747,6 +1862,25 @@ pub fn extract_frames_range(
         }
     }
     existing_keyframes(&directory, from_ms, to_ms, fps)
+}
+
+/// The part of the movie that shows bundle times `from_ms..to_ms`, as a start and a length in
+/// movie time (ms). The movie's clock starts `offset_ms` into the bundle's, as in
+/// `movie_frames_at`; a range that starts before the movie is cut at the movie's start, so it
+/// still ends at `to_ms`.
+fn movie_window(from_ms: u64, to_ms: u64, offset_ms: u64) -> (u64, u64) {
+    let start = from_ms.saturating_sub(offset_ms);
+    let end = to_ms.saturating_sub(offset_ms);
+    (start, end.saturating_sub(start))
+}
+
+/// `frame-0042.png` → 42; anything else sorts last.
+fn frame_number(path: &Path) -> u64 {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("frame-"))
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(u64::MAX)
 }
 
 fn generated_frame(path: &Path) -> bool {
@@ -2041,6 +2175,70 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn frame_ranges_before_the_movie_start_still_end_on_time_and_sort_by_number() {
+        // Bundle 0.2-1.5 s with the movie starting at 0.5 s: movie 0-1.0 s, not 0-1.3 s.
+        assert_eq!(movie_window(200, 1_500, 500), (0, 1_000));
+        assert_eq!(movie_window(800, 1_500, 500), (300, 700));
+        assert_eq!(movie_window(100, 400, 500), (0, 0));
+        assert_eq!(movie_window(1_000, 2_000, 0), (1_000, 1_000));
+        let mut frames: Vec<PathBuf> = ["frame-1000.png", "frame-999.png", "frame-002.png"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        frames.sort_by_key(|path| frame_number(path));
+        assert_eq!(
+            frames,
+            ["frame-002.png", "frame-999.png", "frame-1000.png"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn config_writers_never_share_a_temp_file_and_a_linked_config_stays_a_link() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        // Writers at once each finish with a whole file and leave no temp file behind.
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    write_config(path, &serde_json::json!({ "writer": i })).unwrap();
+                });
+            }
+        });
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw["writer"].is_u64(), "{raw}");
+        let names: Vec<_> = fs::read_dir(&fixture.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("config.json")]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dotfiles = fixture.0.join("dotfiles");
+            fs::create_dir_all(&dotfiles).unwrap();
+            let real = dotfiles.join("scrawl.json");
+            fs::write(&real, br#"{"customKey":1}"#).unwrap();
+            let linked = fixture.0.join("linked/config.json");
+            fs::create_dir_all(linked.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("../dotfiles/scrawl.json", &linked).unwrap();
+            ensure_ingest_token_in(&linked).unwrap();
+            assert!(
+                fs::symlink_metadata(&linked)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let raw: serde_json::Value = serde_json::from_slice(&fs::read(&real).unwrap()).unwrap();
+            assert_eq!(raw["customKey"], 1);
+            assert!(raw["ingestToken"].is_string());
+            let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
     }
@@ -2430,6 +2628,61 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("didn't answer"), "{err:#}");
         assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn http_get_decodes_chunked_replies_and_keeps_one_deadline() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            decode_chunked(b"4;ext=1\r\n{\"da\r\na\r\nta\":[1,2]}\r\n0\r\nX-Trailer: 1\r\n\r\n")
+                .unwrap(),
+            br#"{"data":[1,2]}"#
+        );
+        assert!(decode_chunked(b"10\r\nshort\r\n").is_err());
+        assert!(decode_chunked(b"zz\r\n").is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 256];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                if i == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n",
+                        )
+                        .unwrap();
+                } else {
+                    // A byte every 50 ms: never idle long enough for a per-read timeout.
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                    for _ in 0..40 {
+                        if stream.write_all(b"x").is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        });
+        let body = http_get(address, None, "/api/session", Duration::from_secs(1)).unwrap();
+        assert_eq!(body, br#"{"a":1}"#);
+        let started = Instant::now();
+        let err = http_get(address, None, "/api/session", Duration::from_millis(300)).unwrap_err();
+        assert!(format!("{err:#}").contains("didn't answer"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_millis(900));
         let _ = server.join();
     }
 }

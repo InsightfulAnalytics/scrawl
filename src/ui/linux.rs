@@ -410,8 +410,15 @@ impl PillChrome {
     }
 }
 
-/// Whether the pointer is over the pill's window.
+/// Whether the pointer is over the pill's window. Asked every frame while the pill is unfolded,
+/// and each answer costs a Hyprland socket connection and X round trips, so it's read at most
+/// every 40 ms (a few frames), far quicker than a pointer leaves the pill and is noticed.
 pub(super) fn pointer_on_hud_pill() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    linux::at_most_every(Duration::from_millis(40), &LAST, read_pointer_on_hud_pill)
+}
+
+fn read_pointer_on_hud_pill() -> bool {
     let (Some(id), Some((x, y))) = (own_window(&PILL_WINDOW), linux::cursor_position()) else {
         return false;
     };

@@ -68,7 +68,12 @@ fn stage_transcribe_shared_objects() {
             count += 1;
             for dir in [profile.to_path_buf(), profile.join("deps")] {
                 std::fs::create_dir_all(&dir).expect("create runtime directory");
-                std::fs::copy(&path, dir.join(name)).expect("stage transcribe library");
+                // Copied beside it, then renamed over it: a `scrawl` still running from this
+                // folder has the old library mapped, and rewriting that file in place can kill
+                // it with SIGBUS. A rename leaves the old file to it until it exits.
+                let staged = dir.join(format!(".{}.staging", name.to_string_lossy()));
+                std::fs::copy(&path, &staged).expect("stage transcribe library");
+                std::fs::rename(&staged, dir.join(name)).expect("stage transcribe library");
             }
         }
         assert!(count > 0, "No shared libraries in {}", source.display());

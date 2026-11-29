@@ -4,6 +4,7 @@
 #
 #   ./scripts/linux/install-local.sh            # cargo build --release, then install
 #   ./scripts/linux/install-local.sh --no-build # install what target/release holds
+#   ./scripts/linux/install-local.sh --force    # restart the app even while it's recording
 #
 # Puts the binary and transcribe.cpp's libraries (found beside it through $ORIGIN) in
 # ~/.local/lib/scrawl, links ~/.local/bin/scrawl to it, and adds the app launcher entry and icon.
@@ -17,7 +18,64 @@ bin="$HOME/.local/bin"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/hicolor/256x256/apps"
 
-if [[ "${1:-}" != "--no-build" ]]; then
+build=1
+force=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-build) build=0 ;;
+    --force) force=1 ;;
+    *) echo "Unknown option: $arg (expected --no-build or --force)" >&2; exit 2 ;;
+  esac
+done
+
+# The tray app's processes (`scrawl app`, perhaps `app --record`), not every process called
+# scrawl: a `scrawl` command someone is running (`scrawl zoom`, `scrawl send`) is left alone.
+app_pids() {
+  local pid
+  for pid in $(pgrep -x scrawl 2>/dev/null); do
+    tr '\0' '\n' 2>/dev/null < "/proc/$pid/cmdline" | sed -n 2p | grep -qx app && echo "$pid"
+  done
+  return 0
+}
+
+# Where captures go: SCRAWL_CAPTURES_DIR, else "capturesDir" in config.json (a leading ~ is
+# home), else the built-in folder, as `handoff::default_captures_dir` decides.
+captures_dir() {
+  local config="${XDG_CONFIG_HOME:-$HOME/.config}/scrawl/config.json" dir=""
+  if [[ -n "${SCRAWL_CAPTURES_DIR:-}" ]]; then
+    dir="$SCRAWL_CAPTURES_DIR"
+  elif [[ -f "$config" ]] && command -v jq >/dev/null; then
+    dir="$(jq -r '.capturesDir // empty | strings' "$config" 2>/dev/null || true)"
+    [[ "$dir" == "~" || "$dir" == "~/"* ]] && dir="$HOME${dir:1}"
+  fi
+  [[ "$dir" == /* && -d "$dir" ]] || dir="${XDG_DATA_HOME:-$HOME/.local/share}/scrawl/captures"
+  echo "$dir"
+}
+
+# Whether the app looks to be recording: the newest bundle has no scrawl.json yet (it's written
+# when a capture is finished) and something in it changed in the last few minutes. The app
+# has no SIGTERM handler, so restarting it now would leave that capture unfinished.
+capture_under_way() {
+  [[ -n "$(app_pids)" ]] || return 1
+  local dir newest
+  dir="$(captures_dir)"
+  [[ -d "$dir" ]] || return 1
+  newest="$(ls -1td "$dir"/*.scrawl 2>/dev/null | head -n 1 || true)"
+  [[ -n "$newest" && ! -f "$newest/scrawl.json" ]] || return 1
+  [[ -n "$(find "$newest" -mmin -5 -print -quit 2>/dev/null)" ]]
+}
+
+refuse_while_recording() {
+  if (( ! force )) && capture_under_way; then
+    echo "Scrawl looks to be recording ($(ls -1td "$(captures_dir)"/*.scrawl | head -n 1))." >&2
+    echo "Finish the capture first, or pass --force to restart it anyway. $1" >&2
+    exit 1
+  fi
+}
+
+refuse_while_recording "Nothing was installed."
+
+if (( build )); then
   (cd "$root" && cargo build --release)
 fi
 release="$root/target/release"
@@ -56,9 +114,23 @@ sed "s|^Exec=.*|Exec=$lib/scrawl app|" "$root/packaging/linux/dev.kitlangton.scr
   > "$apps/dev.kitlangton.scrawl.desktop"
 update-desktop-database "$apps" >/dev/null 2>&1 || true
 
-# Restart the tray app from the new binary, outside this shell's process group.
-pkill -x scrawl 2>/dev/null || true
-for _ in $(seq 20); do pgrep -x scrawl >/dev/null || break; sleep 0.1; done
+# Restart the tray app from the new binary, outside this shell's process group. A capture may
+# have started during the build: the files are in place, so only the restart is held back.
+refuse_while_recording "It is installed; restart Scrawl when the capture is done."
+pids="$(app_pids)"
+if [[ -n "$pids" ]]; then
+  # shellcheck disable=SC2086
+  kill $pids 2>/dev/null || true
+  # The new copy waits for the old one's instance lock, so make sure it's gone.
+  for _ in $(seq 50); do
+    alive=0
+    for pid in $pids; do kill -0 "$pid" 2>/dev/null && alive=1; done
+    (( alive )) || break
+    sleep 0.1
+  done
+  # shellcheck disable=SC2086
+  (( alive )) && kill -9 $pids 2>/dev/null || true
+fi
 if command -v uwsm-app >/dev/null 2>&1; then
   setsid uwsm-app -- "$lib/scrawl" app >/dev/null 2>&1 < /dev/null &
 else

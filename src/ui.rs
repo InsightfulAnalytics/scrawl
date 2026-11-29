@@ -636,10 +636,22 @@ impl IslandPhase {
 }
 
 /// A capture that failed to build leaves its folder behind; an empty one is only clutter
-/// (`latest` and retention skip it). One holding anything is kept for `scrawl recover`.
+/// (`latest` and retention skip it). One with a movie is kept for `scrawl recover`; one without
+/// (finished before the screen was shared) can't be rebuilt, and recover would only fail on it
+/// at every launch, so it goes too.
 fn remove_failed_bundle(dir: &std::path::Path) {
     if std::fs::remove_dir(dir).is_ok() {
         scrawl_log(format!("removed the empty folder of a failed capture: {}", dir.display()));
+        return;
+    }
+    let has_movie = ["recording.mp4", "recording.mov"].iter().any(|name| {
+        std::fs::metadata(dir.join(name)).is_ok_and(|meta| meta.len() > 0)
+    });
+    if !has_movie && std::fs::remove_dir_all(dir).is_ok() {
+        scrawl_log(format!(
+            "removed a failed capture with no movie to rebuild from: {}",
+            dir.display()
+        ));
     }
 }
 
@@ -2893,62 +2905,69 @@ impl ScrawlCoordinator {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let (screen_session, audio_recorder, window_log) = match source {
-                        CaptureSource::Screen {
-                            session,
-                            audio,
-                            windows,
-                        } => (session, audio, windows),
-                        CaptureSource::Phone(session) => {
-                            let finalized = session.stop().and_then(|recording| {
-                                crate::phone::finalize_live_capture(
-                                    &bundle_dir,
-                                    recording,
-                                    events,
-                                    strokes,
-                                    None,
-                                )
-                            });
-                            if let Err(error) = &finalized {
-                                scrawl_log(format!("iPhone capture failed: {error:#}"));
+                    // A panic while building would leave the island in "Processing…" for good,
+                    // and the shortcut and picker refuse to start while it is: make it a failure.
+                    let build = std::panic::AssertUnwindSafe(move || {
+                        let (screen_session, audio_recorder, window_log) = match source {
+                            CaptureSource::Screen {
+                                session,
+                                audio,
+                                windows,
+                            } => (session, audio, windows),
+                            CaptureSource::Phone(session) => {
+                                let finalized = session.stop().and_then(|recording| {
+                                    crate::phone::finalize_live_capture(
+                                        &bundle_dir,
+                                        recording,
+                                        events,
+                                        strokes,
+                                        None,
+                                    )
+                                });
+                                if let Err(error) = &finalized {
+                                    scrawl_log(format!("iPhone capture failed: {error:#}"));
+                                }
+                                let duration_ms =
+                                    finalized.as_ref().map_or(0, |(_, b, _)| b.duration_ms);
+                                return (finalized, duration_ms);
                             }
-                            let duration_ms =
-                                finalized.as_ref().map_or(0, |(_, b, _)| b.duration_ms);
-                            return (finalized, duration_ms);
-                        }
-                        CaptureSource::Lab => {
-                            return (Err(anyhow::anyhow!("a lab recording has no bundle")), 0);
-                        }
-                    };
-                    let stop_started = Instant::now();
-                    let (recording, recorded_audio, mut activity) = std::thread::scope(|s| {
-                        let screen_handle = s.spawn(|| screen_session.stop());
-                        let win_handle = s.spawn(|| {
-                            window_log
-                                .map(crate::windows::WindowLogger::stop)
-                                .unwrap_or_default()
+                            CaptureSource::Lab => {
+                                return (Err(anyhow::anyhow!("a lab recording has no bundle")), 0);
+                            }
+                        };
+                        let stop_started = Instant::now();
+                        let (recording, recorded_audio, mut activity) = std::thread::scope(|s| {
+                            let screen_handle = s.spawn(|| screen_session.stop());
+                            let win_handle = s.spawn(|| {
+                                window_log
+                                    .map(crate::windows::WindowLogger::stop)
+                                    .unwrap_or_default()
+                            });
+                            let audio = audio_recorder.and_then(|r| r.stop().ok());
+                            (
+                                screen_handle.join().unwrap(),
+                                audio,
+                                win_handle.join().unwrap_or_default(),
+                            )
                         });
-                        let audio = audio_recorder.and_then(|r| r.stop().ok());
-                        (
-                            screen_handle.join().unwrap(),
-                            audio,
-                            win_handle.join().unwrap_or_default(),
-                        )
+                        activity.stop_started = Some(stop_started);
+                        activity.stop_ms = Some(stop_started.elapsed().as_millis() as u64);
+                        let duration_ms = recording.duration_ms;
+                        let finalized = crate::finalize_capture_bundle(
+                            &bundle_dir,
+                            target,
+                            recording,
+                            strokes,
+                            events,
+                            recorded_audio,
+                            None,
+                            activity,
+                        );
+                        (finalized, duration_ms)
                     });
-                    activity.stop_started = Some(stop_started);
-                    activity.stop_ms = Some(stop_started.elapsed().as_millis() as u64);
-                    let duration_ms = recording.duration_ms;
-                    let finalized = crate::finalize_capture_bundle(
-                        &bundle_dir,
-                        target,
-                        recording,
-                        strokes,
-                        events,
-                        recorded_audio,
-                        None,
-                        activity,
-                    );
-                    (finalized, duration_ms)
+                    std::panic::catch_unwind(build).unwrap_or_else(|_| {
+                        (Err(anyhow::anyhow!("Building the capture crashed")), 0)
+                    })
                 })
                 .await;
 
@@ -2987,7 +3006,11 @@ impl ScrawlCoordinator {
                         return None;
                     }
                     let frame_count = bundle.keyframes.len();
-                    let _ = crate::handoff::copy_bundle_to_clipboard(&dir);
+                    if let Err(error) = crate::handoff::copy_bundle_to_clipboard(&dir) {
+                        // The island would say "Copied" over whatever the clipboard held.
+                        scrawl_log(format!("copy to the clipboard failed: {error:#}"));
+                        coord.completed_note = Some("Not copied to the clipboard".to_owned());
+                    }
                     coord.completed_dir = Some(dir.clone());
                     coord.last_local_capture_ms = crate::now_epoch_ms();
                     if route.is_some() || look.is_some() {

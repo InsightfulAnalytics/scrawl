@@ -8,8 +8,9 @@
 
 use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Linux input event codes (`linux/input-event-codes.h`).
 pub mod code {
@@ -80,7 +81,7 @@ struct Reader {
 static READER: OnceLock<Reader> = OnceLock::new();
 static STARTED: Mutex<bool> = Mutex::new(false);
 
-fn event_devices() -> Vec<std::path::PathBuf> {
+fn event_devices() -> Vec<PathBuf> {
     let mut list: Vec<_> = std::fs::read_dir("/dev/input")
         .map(|entries| {
             entries
@@ -97,7 +98,7 @@ fn event_devices() -> Vec<std::path::PathBuf> {
     list
 }
 
-fn open(path: &std::path::Path) -> Option<OwnedFd> {
+fn open(path: &Path) -> Option<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .read(true)
@@ -165,22 +166,21 @@ pub fn start() -> bool {
     if *started {
         return true;
     }
-    let fds: Vec<OwnedFd> = event_devices()
+    let devices: Vec<Device> = event_devices()
         .iter()
-        .filter_map(|p| open(p))
-        .filter(interesting)
+        .filter_map(|p| Device::open(p))
         .collect();
-    if fds.is_empty() {
+    if devices.is_empty() {
         return false;
     }
-    crate::capture::scrawl_log(format!("input devices: reading {}", fds.len()));
+    crate::capture::scrawl_log(format!("input devices: reading {}", devices.len()));
     READER.get_or_init(|| Reader {
         held: Mutex::new(Held::default()),
         pressed: Mutex::new(HashSet::new()),
     });
     *started = std::thread::Builder::new()
         .name("scrawl-evdev".into())
-        .spawn(move || read_loop(fds))
+        .spawn(move || read_loop(devices))
         .is_ok();
     *started
 }
@@ -219,71 +219,152 @@ pub fn held() -> Option<Held> {
     })
 }
 
-fn read_loop(fds: Vec<OwnedFd>) {
+/// How often `/dev/input` is listed again, for a keyboard or mouse plugged in after Scrawl
+/// started reading. Listing it and opening nothing new costs a few system calls.
+const RESCAN: Duration = Duration::from_secs(2);
+
+/// One keyboard or mouse being read.
+struct Device {
+    path: PathBuf,
+    fd: OwnedFd,
+    axes: Option<[(i32, i32); 2]>,
+    /// What this device holds down, so a device unplugged with a key held doesn't leave it held
+    /// forever: a stuck Shift would mean endless ink and an overlay keeping the pointer.
+    keys: HashSet<u16>,
+}
+
+impl Device {
+    /// The device at `path`, if Scrawl may read it and it's a keyboard or a mouse.
+    fn open(path: &Path) -> Option<Self> {
+        let fd = open(path).filter(interesting)?;
+        let axes = absolute_axes(&fd);
+        Some(Self {
+            path: path.to_owned(),
+            fd,
+            axes,
+            keys: HashSet::new(),
+        })
+    }
+
+    /// Applies one input event to what this device holds and to `held`'s pointer. A key or
+    /// button going down goes into `pressed` too: a click can be over before the next poll.
+    fn apply(&mut self, held: &mut Held, pressed: &mut HashSet<u16>, kind: u16, code: u16, value: i32) {
+        match (kind, self.axes) {
+            (EV_KEY, _) if value != 2 => {
+                if value == 1 {
+                    self.keys.insert(code);
+                    pressed.insert(code);
+                } else {
+                    self.keys.remove(&code);
+                }
+            }
+            (EV_ABS, Some(ranges)) if code == ABS_X || code == ABS_Y => {
+                let (min, max) = ranges[usize::from(code)];
+                let at = f64::from(value - min) / f64::from(max - min);
+                let mut point = held.absolute.unwrap_or([0.5, 0.5]);
+                point[usize::from(code)] = at.clamp(0.0, 1.0);
+                held.absolute = Some(point);
+            }
+            (EV_REL, _) if code == REL_X || code == REL_Y => held.absolute = None,
+            _ => {}
+        }
+    }
+}
+
+/// What the devices hold between them: a key is down while any device holds it.
+fn held_keys(devices: &[Device]) -> HashSet<u16> {
+    devices.iter().flat_map(|d| d.keys.iter().copied()).collect()
+}
+
+/// Opens the keyboards and mice in `/dev/input` that aren't being read yet.
+fn add_new_devices(devices: &mut Vec<Device>) {
+    let reading: HashSet<PathBuf> = devices.iter().map(|d| d.path.clone()).collect();
+    for path in event_devices() {
+        if reading.contains(&path) {
+            continue;
+        }
+        if let Some(device) = Device::open(&path) {
+            crate::capture::scrawl_log(format!("input devices: reading {}", path.display()));
+            devices.push(device);
+        }
+    }
+}
+
+fn read_loop(mut devices: Vec<Device>) {
     // struct input_event on 64-bit Linux: timeval (16), type (2), code (2), value (4).
     const SIZE: usize = 24;
-    let axes: Vec<Option<[(i32, i32); 2]>> = fds.iter().map(absolute_axes).collect();
-    let mut polls: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|fd| libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
     let mut buffer = [0_u8; SIZE * 64];
+    let mut last_scan = Instant::now();
     loop {
+        if last_scan.elapsed() >= RESCAN {
+            last_scan = Instant::now();
+            add_new_devices(&mut devices);
+        }
+        let mut polls: Vec<libc::pollfd> = devices
+            .iter()
+            .map(|device| libc::pollfd {
+                fd: device.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // With every device gone this only waits out the timeout, until the next rescan.
         // SAFETY: `polls` outlives the call and its length is passed with it.
         let ready = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as _, 1_000) };
         if ready < 0 {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
-        for (poll, axes) in polls.iter_mut().zip(&axes) {
-            if poll.revents & libc::POLLIN == 0 {
-                continue;
-            }
-            // SAFETY: reads into `buffer`, at most its length.
-            let n = unsafe { libc::read(poll.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-            if n <= 0 {
-                continue;
-            }
-            for event in buffer[..n as usize].chunks_exact(SIZE) {
-                let kind = u16::from_ne_bytes([event[16], event[17]]);
-                let code = u16::from_ne_bytes([event[18], event[19]]);
-                let value = i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
-                let Some(reader) = READER.get() else {
-                    continue;
-                };
-                let mut held = reader
-                    .held
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match (kind, axes) {
-                    (EV_KEY, _) if value != 2 => {
-                        if value == 1 {
-                            held.keys.insert(code);
-                            reader
-                                .pressed
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(code);
-                        } else {
-                            held.keys.remove(&code);
-                        }
+        let Some(reader) = READER.get() else {
+            continue;
+        };
+        if ready == 0 {
+            continue;
+        }
+        let mut held = reader
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pressed = reader
+            .pressed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut gone = Vec::new();
+        for (i, (poll, device)) in polls.iter().zip(devices.iter_mut()).enumerate() {
+            if poll.revents & libc::POLLIN != 0 {
+                // SAFETY: reads into `buffer`, at most its length.
+                let n = unsafe { libc::read(poll.fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                if n > 0 {
+                    for event in buffer[..n as usize].chunks_exact(SIZE) {
+                        let kind = u16::from_ne_bytes([event[16], event[17]]);
+                        let code = u16::from_ne_bytes([event[18], event[19]]);
+                        let value =
+                            i32::from_ne_bytes([event[20], event[21], event[22], event[23]]);
+                        device.apply(&mut held, &mut pressed, kind, code, value);
                     }
-                    (EV_ABS, Some(ranges)) if code == ABS_X || code == ABS_Y => {
-                        let (min, max) = ranges[usize::from(code)];
-                        let at = f64::from(value - min) / f64::from(max - min);
-                        let mut point = held.absolute.unwrap_or([0.5, 0.5]);
-                        point[usize::from(code)] = at.clamp(0.0, 1.0);
-                        held.absolute = Some(point);
+                } else {
+                    // An unplugged device reads as ENODEV; nothing to read yet loses nothing.
+                    let error = std::io::Error::last_os_error().raw_os_error();
+                    if n == 0 || !matches!(error, Some(libc::EAGAIN | libc::EINTR)) {
+                        gone.push(i);
+                        continue;
                     }
-                    (EV_REL, _) if code == REL_X || code == REL_Y => held.absolute = None,
-                    _ => {}
                 }
             }
+            // A device that went away reports a hang-up or an error, often with nothing to
+            // read: left in the list, it would make poll answer at once, forever.
+            if poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                gone.push(i);
+            }
         }
+        for &i in gone.iter().rev() {
+            let device = devices.remove(i);
+            crate::capture::scrawl_log(format!(
+                "input devices: {} went away",
+                device.path.display()
+            ));
+        }
+        held.keys = held_keys(&devices);
     }
 }
 
@@ -330,5 +411,38 @@ mod tests {
         assert_eq!(vk_for_evdev_code(59), Some(0x70));
         assert_eq!(vk_for_evdev_code(88), Some(0x7B));
         assert_eq!(vk_for_evdev_code(code::KEY_LEFTSHIFT), None);
+    }
+
+    fn device(path: &str) -> Device {
+        Device {
+            path: PathBuf::from(path),
+            fd: OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
+            axes: None,
+            keys: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn keys_held_on_an_unplugged_device_are_let_go() {
+        let (mut held, mut pressed) = (Held::default(), HashSet::new());
+        let mut keyboard = device("/dev/input/event3");
+        let mut other = device("/dev/input/event4");
+        keyboard.apply(&mut held, &mut pressed, EV_KEY, code::KEY_LEFTSHIFT, 1);
+        keyboard.apply(&mut held, &mut pressed, EV_KEY, code::KEY_LEFTCTRL, 1);
+        other.apply(&mut held, &mut pressed, EV_KEY, code::KEY_LEFTCTRL, 1);
+        // Auto-repeat changes nothing.
+        other.apply(&mut held, &mut pressed, EV_KEY, code::KEY_LEFTCTRL, 2);
+        let mut devices = vec![keyboard, other];
+        held.keys = held_keys(&devices);
+        assert!(held.shift() && held.ctrl());
+        assert!(pressed.contains(&code::KEY_LEFTSHIFT));
+        // The keyboard holding Shift goes away: Shift is up, and Ctrl stays down while the
+        // other device still holds it.
+        devices.remove(0);
+        held.keys = held_keys(&devices);
+        assert!(!held.shift());
+        assert!(held.ctrl());
+        devices[0].apply(&mut held, &mut pressed, EV_KEY, code::KEY_LEFTCTRL, 0);
+        assert!(held_keys(&devices).is_empty());
     }
 }
