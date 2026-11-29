@@ -1622,10 +1622,27 @@ fn main() -> Result<()> {
             }
             // Launching Scrawl again (from the app grid) opens the running one's Settings: GNOME
             // shows no tray icon without the AppIndicator extension.
+            // The instance lock comes first: the socket is only up once the UI is, so a second
+            // launch in the meantime would start a second app (`linux::ipc::claim_instance`).
             #[cfg(target_os = "linux")]
-            if linux::ipc::running() {
-                linux::ipc::send(if record { "shortcut record" } else { "open" })?;
-                return Ok(());
+            {
+                let first = linux::ipc::claim_instance();
+                if linux::ipc::running() {
+                    linux::ipc::send(if record { "shortcut record" } else { "open" })?;
+                    return Ok(());
+                }
+                if !first {
+                    // Another copy is starting. A record press is already being answered by it
+                    // (the press that started it); passing this one on would finish that
+                    // recording as soon as it began, so it's dropped. A launch shows Settings.
+                    if record {
+                        capture::scrawl_log("app: Scrawl is already starting; ignoring --record");
+                        return Ok(());
+                    }
+                    if linux::ipc::send_when_listening("open", std::time::Duration::from_secs(30))? {
+                        return Ok(());
+                    }
+                }
             }
             ui::run_app(None, record, iphone, None);
             Ok(())

@@ -27,7 +27,7 @@ pub mod shortcuts;
 pub mod x11;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -61,9 +61,18 @@ pub fn session() -> Session {
 /// A value read at most once a second: the display layout and window lists change rarely, and
 /// the pointer is polled many times a second.
 pub(crate) fn once_a_second<T: Clone>(slot: &Mutex<Option<(Instant, T)>>, read: impl FnOnce() -> T) -> T {
+    at_most_every(Duration::from_secs(1), slot, read)
+}
+
+/// A value read at most once per `interval`; in between, the last answer.
+pub(crate) fn at_most_every<T: Clone>(
+    interval: Duration,
+    slot: &Mutex<Option<(Instant, T)>>,
+    read: impl FnOnce() -> T,
+) -> T {
     let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((at, value)) = &*slot
-        && at.elapsed() < Duration::from_secs(1)
+        && at.elapsed() < interval
     {
         return value.clone();
     }
@@ -89,7 +98,18 @@ pub fn app_executable() -> std::io::Result<PathBuf> {
     std::env::var_os("APPIMAGE")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
-        .map_or_else(std::env::current_exe, Ok)
+        .map_or_else(|| std::env::current_exe().map(installed_path), Ok)
+}
+
+/// The path an executable was started from, even after it was replaced on disk. Linux reports
+/// a running program whose file was unlinked (`install-local.sh` renames a new binary over the
+/// old) as `/path/scrawl (deleted)`; the new binary is at `/path/scrawl`, which is the one to run.
+fn installed_path(exe: PathBuf) -> PathBuf {
+    let text = exe.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(path) if Path::new(path).is_file() || !exe.exists() => PathBuf::from(path),
+        _ => exe,
+    }
 }
 
 /// A window id as `WindowInfo::hwnd` carries it. X ids fit in 29 bits (the X protocol keeps
@@ -211,10 +231,23 @@ pub fn prepare_process() {
         // SAFETY: called from `main` before any other thread exists.
         unsafe {
             std::env::remove_var("WAYLAND_DISPLAY");
-            // GTK dialogs GPUI opens (file pickers) and xdg-open's children follow along.
+            // GTK dialogs GPUI opens (file pickers) follow along; what Scrawl opens gets the
+            // display back (`restore_session_env`).
             std::env::set_var("SCRAWL_WAYLAND_DISPLAY", &wayland.unwrap_or_default());
         }
     }
+}
+
+/// Gives a program Scrawl starts on the person's behalf (the browser, the file manager, through
+/// `xdg-open`) the session's Wayland display back. `prepare_process` hid it from this process
+/// only so GPUI would use XWayland; inherited, it would start those apps under XWayland too.
+pub fn restore_session_env(command: &mut std::process::Command) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && let Some(display) = wayland_display()
+    {
+        command.env("WAYLAND_DISPLAY", display);
+    }
+    command.env_remove("SCRAWL_WAYLAND_DISPLAY");
 }
 
 /// The Wayland display name the session had, if it is a Wayland session.
@@ -374,5 +407,21 @@ mod tests {
         assert_eq!(pretty_app_name("gnome-terminal-server"), "Gnome Terminal Server");
         assert_eq!(pretty_app_name("org.gnome.Nautilus"), "Nautilus");
         assert_eq!(pretty_app_name("Google-chrome"), "Google Chrome");
+    }
+
+    #[test]
+    fn a_replaced_executable_is_run_from_its_installed_path() {
+        let dir = std::env::temp_dir().join(format!("scrawl-exe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join("scrawl");
+        std::fs::write(&installed, b"").unwrap();
+        let deleted = dir.join("scrawl (deleted)");
+        assert_eq!(installed_path(deleted.clone()), installed);
+        assert_eq!(installed_path(installed.clone()), installed);
+        // A file really called that, with nothing installed beside it, stays as it is.
+        std::fs::remove_file(&installed).unwrap();
+        std::fs::write(&deleted, b"").unwrap();
+        assert_eq!(installed_path(deleted.clone()), deleted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
