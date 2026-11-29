@@ -110,6 +110,8 @@ struct Recorder {
     video: bool,
     first_frame_ms: Arc<AtomicU64>,
     last: Option<Vec<u8>>,
+    /// The movie and mp4mux's faststart file, watched while the movie is finished.
+    files: Vec<std::path::PathBuf>,
 }
 
 impl Recorder {
@@ -129,11 +131,19 @@ impl Recorder {
              t. ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale ! video/x-raw,format=RGBA,width={cw},height={ch},pixel-aspect-ratio=1/1 ! appsink name=candidates max-buffers=1 drop=true sync=false emit-signals=false",
             source_launch(source)
         );
+        let mut files = Vec::new();
         if let (Some(encoder), Some(movie)) = (encoder, movie) {
+            // faststart keeps the movie's data in a side file until the end, then copies it in
+            // after the index. By default that file is in /tmp, which is RAM on Arch: keep it
+            // beside the movie instead.
+            let faststart = movie.with_extension("mp4.faststart");
+            let quoted = |path: &Path| path.display().to_string().replace('"', "\\\"");
             launch.push_str(&format!(
-                " t. ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! videorate ! video/x-raw,framerate={FPS}/1 ! videoconvert ! video/x-raw,format=I420 ! {encoder} name=encoder ! h264parse ! mp4mux faststart=true ! filesink location=\"{}\"",
-                movie.display().to_string().replace('"', "\\\"")
+                " t. ! queue max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 ! videorate ! video/x-raw,framerate={FPS}/1 ! videoconvert ! video/x-raw,format=I420 ! {encoder} name=encoder ! h264parse ! mp4mux faststart=true faststart-file=\"{}\" ! filesink location=\"{}\"",
+                quoted(&faststart),
+                quoted(movie)
             ));
+            files = vec![movie.to_path_buf(), faststart];
         }
         let pipeline = gst::parse::launch(&launch)
             .with_context(|| format!("Could not build the recording pipeline: {launch}"))?
@@ -187,6 +197,7 @@ impl Recorder {
             video,
             first_frame_ms,
             last: None,
+            files,
         })
     }
 
@@ -221,10 +232,23 @@ impl Recorder {
         Some(RgbaFrame::new(t_ms, w, h, rgba))
     }
 
-    /// Sends end-of-stream and waits (a few seconds at most) for the movie to be finished.
+    /// Sends end-of-stream and waits for the movie to be finished: 8 s after its files last
+    /// grew (finishing a long one copies all of its data once, which takes a while on a slow
+    /// disk), and no more than 15 minutes in all.
     fn finish(self) -> bool {
+        const QUIET: Duration = Duration::from_secs(8);
         let _ = self.pipeline.send_event(gst::event::Eos::new());
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let started = Instant::now();
+        let mut deadline = started + QUIET;
+        let size = |files: &[std::path::PathBuf]| -> u64 {
+            files
+                .iter()
+                .filter_map(|f| std::fs::metadata(f).ok())
+                .map(|m| m.len())
+                .sum()
+        };
+        let mut last_size = size(&self.files);
+        let mut last_look = started;
         let message = self.pipeline.bus().and_then(|bus| {
             loop {
                 // The candidate sink holds end-of-stream back until its last frame is taken.
@@ -237,7 +261,16 @@ impl Recorder {
                     gst::ClockTime::from_mseconds(20),
                     &[gst::MessageType::Eos, gst::MessageType::Error],
                 );
-                if message.is_some() || Instant::now() >= deadline {
+                let now = Instant::now();
+                if !self.files.is_empty() && now - last_look >= Duration::from_millis(500) {
+                    last_look = now;
+                    let grown = size(&self.files);
+                    if grown != last_size {
+                        last_size = grown;
+                        deadline = (now + QUIET).min(started + Duration::from_secs(15 * 60));
+                    }
+                }
+                if message.is_some() || now >= deadline {
                     break message;
                 }
             }
@@ -249,11 +282,17 @@ impl Recorder {
                 false
             }
             _ => {
-                scrawl_log("Movie failed to finish: no end of stream within 8 s");
+                scrawl_log(format!(
+                    "Movie failed to finish: no end of stream after {:.0} s",
+                    started.elapsed().as_secs_f64()
+                ));
                 false
             }
         };
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(faststart) = self.files.get(1) {
+            let _ = std::fs::remove_file(faststart);
+        }
         finished && self.video
     }
 }
