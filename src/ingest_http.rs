@@ -1,5 +1,6 @@
-//! Connection admission and header deadlines for ingest. Body reads keep their existing
-//! per-read timeout, so a progressing upload can take longer than the header deadline.
+//! Connection admission and deadlines for ingest. The header has its own short deadline; a
+//! body has one sized to its length (`body_deadline`), read only once access was checked from
+//! the header, so a client that trickles bytes can't hold the connection slots.
 
 use std::io::{self, Read};
 use std::net::TcpStream;
@@ -40,6 +41,72 @@ pub fn read_header(stream: &mut TcpStream, timeout: Duration) -> io::Result<Opti
     let result = read_header_until(stream, Instant::now() + timeout);
     stream.set_read_timeout(previous_timeout)?;
     result
+}
+
+/// How long a body of `len` bytes may take to arrive: 10 s, plus 4 s per MiB (a floor of about
+/// 256 KiB/s), so a client that declares a body and trickles it can't hold a connection slot.
+pub fn body_deadline(len: usize) -> Duration {
+    Duration::from_secs(10) + Duration::from_secs(4).saturating_mul((len >> 20) as u32 + 1)
+}
+
+/// Reads a body of exactly `len` bytes by `timeout` from now. The buffer grows as bytes arrive,
+/// so a declared length costs nothing until the data is there. Restores the socket's timeout.
+pub fn read_body(stream: &mut TcpStream, len: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+    let previous_timeout = stream.read_timeout()?;
+    let result = read_body_until(stream, len, Instant::now() + timeout);
+    stream.set_read_timeout(previous_timeout)?;
+    result
+}
+
+fn read_body_until(stream: &mut TcpStream, len: usize, deadline: Instant) -> io::Result<Vec<u8>> {
+    const CHUNK: usize = 256 * 1024;
+    let mut body = Vec::with_capacity(len.min(CHUNK));
+    let mut chunk = vec![0_u8; len.min(CHUNK)];
+    while body.len() < len {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP body deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let want = (len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // A read timeout is `WouldBlock` on Unix.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP body deadline exceeded",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(body)
+}
+
+/// After answering a request whose body is left unread: stops writing and reads what the client
+/// is still sending for a moment (at most `limit` bytes, half a second), so the answer isn't
+/// lost to a reset when the socket closes with unread data.
+pub fn drain(stream: &mut TcpStream, limit: usize) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut discard = [0_u8; 4096];
+    let mut read = 0;
+    while read < limit {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match stream.read(&mut discard) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => read += n,
+        }
+    }
 }
 
 fn read_header_until(stream: &mut TcpStream, deadline: Instant) -> io::Result<Option<String>> {
@@ -92,6 +159,44 @@ mod tests {
         assert!(connections.acquire().is_none());
         permits.pop();
         assert!(connections.acquire().is_some());
+    }
+
+    #[test]
+    fn a_trickled_body_runs_out_of_time_and_a_whole_one_is_read() {
+        let (mut server, mut client) = pair();
+        let body_timeout = Some(Duration::from_secs(30));
+        server.set_read_timeout(body_timeout).unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..20 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            client
+        });
+        let started = Instant::now();
+        let err = read_body(&mut server, 1_000, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(server.read_timeout().unwrap(), body_timeout);
+        drop(writer.join().unwrap());
+
+        let (mut server, mut client) = pair();
+        client.write_all(b"hello").unwrap();
+        assert_eq!(
+            read_body(&mut server, 5, Duration::from_secs(1)).unwrap(),
+            b"hello"
+        );
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(
+            read_body(&mut server, 5, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(body_deadline(250 << 20) > Duration::from_secs(600));
+        assert!(body_deadline(16 * 1024) < Duration::from_secs(20));
     }
 
     #[test]

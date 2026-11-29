@@ -247,19 +247,38 @@ pub fn retry_due(captures: &Path, now: u64, forward: Forward) -> Report {
     report
 }
 
-/// Retries pending deliveries in `captures` every 15 s for as long as the process runs;
-/// `on_sent` hears about each that went through.
-pub fn spawn_retries(captures: PathBuf, forward: Forward, on_sent: fn(&Path, &Pending)) {
+/// Retries pending deliveries every 15 s for as long as the process runs, in the folders
+/// `captures` names on each pass (so a captures folder chosen in Settings, or a drive plugged in
+/// after launch, is picked up); `on_sent` hears about each that went through.
+pub fn spawn_retries(
+    captures: impl Fn() -> Vec<PathBuf> + Send + 'static,
+    forward: Forward,
+    on_sent: fn(&Path, &Pending),
+) {
     let _ = std::thread::Builder::new()
         .name("scrawl-deliver".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(SCAN_EVERY);
-                for (dir, pending) in retry_due(&captures, crate::now_epoch_ms(), forward).sent {
-                    on_sent(&dir, &pending);
+                for dir in retry_dirs(captures()) {
+                    for (dir, pending) in retry_due(&dir, crate::now_epoch_ms(), forward).sent {
+                        on_sent(&dir, &pending);
+                    }
                 }
             }
         });
+}
+
+/// `dirs` without repeats (the same folder named twice is scanned once).
+fn retry_dirs(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if !seen.contains(&real) {
+            seen.push(real);
+        }
+    }
+    seen
 }
 
 #[cfg(test)]
@@ -361,6 +380,25 @@ mod tests {
 
     fn down(_: &Path, _: &str) -> Result<()> {
         anyhow::bail!("OpenCode API failed: offline")
+    }
+
+    #[test]
+    fn each_retry_pass_scans_the_folders_named_then_once_each() {
+        let (a, b) = (temp_captures(), temp_captures());
+        let named = std::sync::Mutex::new(vec![a.clone()]);
+        // The folder list is asked for again on each pass, so a later choice is seen.
+        let captures = || named.lock().unwrap().clone();
+        assert_eq!(retry_dirs(captures()), vec![a.canonicalize().unwrap()]);
+        named
+            .lock()
+            .unwrap()
+            .extend([b.clone(), a.join("."), a.clone()]);
+        assert_eq!(
+            retry_dirs(captures()),
+            vec![a.canonicalize().unwrap(), b.canonicalize().unwrap()]
+        );
+        std::fs::remove_dir_all(a).unwrap();
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]

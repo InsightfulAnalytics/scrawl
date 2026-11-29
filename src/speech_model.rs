@@ -368,7 +368,7 @@ fn transcribe_one(dir: &Path) {
 /// keyframe's words, `scrawl.json` and `summary.md`. Returns `false` (and keeps the marker)
 /// while there's still no model.
 pub fn transcribe_again(dir: &Path) -> Result<bool> {
-    let (dir, mut bundle) = crate::handoff::load_bundle(dir)?;
+    let (dir, bundle) = crate::handoff::load_bundle(dir)?;
     let wav = dir.join(bundle.audio.as_deref().unwrap_or("audio.wav"));
     anyhow::ensure!(wav.is_file(), "the bundle has no audio.wav any more");
     let transcript = crate::helper::transcribe(&wav)?;
@@ -379,22 +379,112 @@ pub fn transcribe_again(dir: &Path) -> Result<bool> {
     {
         return Ok(false);
     }
+    apply_transcript(&dir, transcript)?;
+    let _ = std::fs::remove_file(dir.join(PENDING));
+    Ok(true)
+}
+
+/// Puts `transcript` and each keyframe's words into the bundle at `dir` and rewrites its
+/// `scrawl.json` and `summary.md`. The manifest is read again under the bundle-rewrite lock, so
+/// a destination recorded while the audio was being transcribed is kept.
+fn apply_transcript(dir: &Path, transcript: crate::model::TranscriptData) -> Result<()> {
+    let _rewrite = crate::handoff::lock_bundle_rewrites();
+    let (dir, mut bundle) = crate::handoff::load_bundle(dir)?;
     let times: Vec<u64> = bundle.keyframes.iter().map(|k| k.t).collect();
-    let said = crate::keyframes::said_per_keyframe(&times, &[], &transcript);
+    let said = crate::keyframes::said_per_keyframe(&times, &recorded_anchors(&bundle), &transcript);
     for (frame, said) in bundle.keyframes.iter_mut().zip(said) {
         frame.said = said;
     }
     bundle.transcript = transcript;
-    std::fs::write(
-        dir.join("scrawl.json"),
-        serde_json::to_vec_pretty(&bundle).context("Could not encode scrawl.json")?,
-    )?;
-    std::fs::write(
-        dir.join("summary.md"),
-        crate::sketch::summary_markdown(&bundle, &dir),
-    )?;
-    let _ = std::fs::remove_file(dir.join(PENDING));
-    Ok(true)
+    crate::handoff::write_bundle_text(
+        &dir,
+        &bundle,
+        &crate::sketch::summary_markdown(&bundle, &dir),
+    )
+    .context("Could not rewrite the bundle")
+}
+
+/// Where each keyframe's words begin, as a fresh build anchors them (`select_keyframes`): when
+/// what it shows began, so words said while drawing or just before a click stay with it. Read
+/// back from the manifest: a mark keyframe's first stroke, a click or drag keyframe's press, a
+/// laser keyframe's first point. A scene change or spoken cue keeps its own time, since the
+/// transition's start and the cue word aren't stored (and a bundle waiting for its transcript
+/// had no words to cue on).
+fn recorded_anchors(bundle: &crate::model::ScrawlBundle) -> Vec<u64> {
+    use crate::model::{InteractionEvent, KeyframeReason};
+    let events = crate::sketch::settled_events(&bundle.events);
+    let near = |a: Option<[f32; 2]>, b: [f32; 2]| {
+        a.is_some_and(|a| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4)
+    };
+    bundle
+        .keyframes
+        .iter()
+        .map(|kf| {
+            let start = match kf.reason {
+                KeyframeReason::Mark => bundle
+                    .marks
+                    .iter()
+                    .filter(|m| {
+                        m.frame.as_deref() == Some(kf.file.as_str())
+                            || kf.mark_id.as_deref() == Some(m.id.as_str())
+                    })
+                    .map(|m| m.t0)
+                    .min(),
+                // The latest press at or before the frame that matches where it was (and, when
+                // that's ambiguous, what the keyframe says happened).
+                KeyframeReason::Click => {
+                    let presses: Vec<(u64, [f32; 2], String)> = events
+                        .iter()
+                        .filter_map(|event| {
+                            match event {
+                                InteractionEvent::Click { t, x, y, .. } => Some((*t, [*x, *y])),
+                                InteractionEvent::Drag { t, x1, y1, .. } => Some((*t, [*x1, *y1])),
+                                _ => None,
+                            }
+                            .map(|(t, at)| (t, at, crate::sketch::describe_event(event)))
+                        })
+                        .filter(|(t, at, _)| *t <= kf.t && near(kf.cursor, *at))
+                        .collect();
+                    presses
+                        .iter()
+                        .rev()
+                        .find(|(_, _, said)| *said == kf.event)
+                        .or(presses.last())
+                        .map(|(t, _, _)| *t)
+                }
+                KeyframeReason::Laser => {
+                    let points = events.iter().filter_map(|event| match event {
+                        InteractionEvent::Point { t, x, y, .. } if near(kf.cursor, [*x, *y]) => {
+                            Some((*t, *t))
+                        }
+                        _ => None,
+                    });
+                    let strokes = bundle
+                        .strokes
+                        .iter()
+                        .filter(|s| {
+                            s.laser
+                                && near(
+                                    kf.cursor,
+                                    s.normalized_points()
+                                        .last()
+                                        .copied()
+                                        .unwrap_or([-1.0, -1.0]),
+                                )
+                        })
+                        .map(|s| (s.t0, s.t1));
+                    points
+                        .chain(strokes)
+                        .min_by_key(|(_, end)| end.abs_diff(kf.t))
+                        .map(|(t0, _)| t0)
+                }
+                KeyframeReason::SceneChange | KeyframeReason::Speech | KeyframeReason::Initial => {
+                    None
+                }
+            };
+            start.map_or(kf.t, |start| start.min(kf.t))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -531,5 +621,99 @@ mod tests {
                     .reason
                     .starts_with("Speech Recognition is off for Scrawl.")
         );
+    }
+
+    fn bundle_on_disk() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "scrawl-retranscribe-{}.scrawl",
+            crate::make_bundle_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1, "id": "t", "createdAtMs": 0, "durationMs": 5_000,
+            "target": {"mode": "display", "displayId": 1,
+                "frame": {"x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0, "scale": 1.0}},
+            "transcript": {"source": "none", "text": "", "segments": []},
+            "strokes": [],
+            "marks": [{"id": "m1", "strokes": [], "t0": 2_100, "t1": 3_200,
+                "boxNorm": [0.1, 0.1, 0.2, 0.2], "shape": "circle", "description": "circled",
+                "frame": "frames/frame-02.png"}],
+            "events": [{"kind": "click", "t": 400, "x": 0.5, "y": 0.5}],
+            "keyframes": [
+                {"index": 1, "t": 700, "reason": "click", "file": "frames/frame-01.png",
+                    "event": "clicked", "cursor": [0.5, 0.5]},
+                {"index": 2, "t": 3_500, "reason": "mark", "file": "frames/frame-02.png",
+                    "event": "circled", "markId": "m1"}
+            ],
+            "contactSheet": "contact-sheet.png"
+        });
+        std::fs::write(dir.join("scrawl.json"), manifest.to_string()).unwrap();
+        dir
+    }
+
+    fn transcript() -> crate::model::TranscriptData {
+        let word = |t0, t1, text: &str| crate::model::WordTiming {
+            t0,
+            t1,
+            text: text.into(),
+        };
+        crate::model::TranscriptData {
+            source: "apple".into(),
+            text: "Open this. Circle that".into(),
+            segments: vec![
+                crate::model::TranscriptSegment {
+                    t0: 300,
+                    t1: 600,
+                    text: "Open this.".into(),
+                },
+                crate::model::TranscriptSegment {
+                    t0: 2_200,
+                    t1: 2_600,
+                    text: "Circle that".into(),
+                },
+            ],
+            words: vec![
+                word(300, 450, "Open"),
+                word(450, 600, "this."),
+                word(2_200, 2_400, "Circle"),
+                word(2_400, 2_600, "that"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_late_transcript_anchors_keyframes_as_a_fresh_build_and_keeps_a_destination() {
+        let dir = bundle_on_disk();
+        let (_, bundle) = crate::handoff::load_bundle(&dir).unwrap();
+        // The click keyframe starts at its press, the mark keyframe at its first stroke.
+        assert_eq!(recorded_anchors(&bundle), vec![400, 2_100]);
+        // A destination recorded while the audio was being transcribed survives the rewrite.
+        let mut routed = bundle.clone();
+        crate::routing::record_destination(
+            &dir,
+            &mut routed,
+            crate::model::Destination {
+                session: "ses_app".into(),
+                title: "APP".into(),
+                via: "localhost".into(),
+                url: None,
+                directory: None,
+            },
+        )
+        .unwrap();
+        apply_transcript(&dir, transcript()).unwrap();
+        let (_, done) = crate::handoff::load_bundle(&dir).unwrap();
+        assert_eq!(done.destination.unwrap().session, "ses_app");
+        // Words said while drawing belong to the mark, not to the keyframe before it.
+        assert_eq!(done.keyframes[0].said.as_deref(), Some("Open this."));
+        assert_eq!(done.keyframes[1].said.as_deref(), Some("Circle that"));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -15,7 +15,7 @@ const NAME: &str = "scrawl";
 /// The binary to link and the folders to look in.
 #[derive(Clone, Debug)]
 pub struct Places {
-    /// This executable's real path, when it is inside Scrawl.app.
+    /// This executable's real path, when it is an installed Scrawl (`installed`).
     pub target: Option<PathBuf>,
     /// Where a new link may go, in order. The first that exists and is writable is used; the
     /// last is created if needed.
@@ -39,10 +39,7 @@ impl Places {
         let target = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .ok()
-            .filter(|exe| {
-                exe.ancestors()
-                    .any(|p| p.extension().is_some_and(|e| e == "app"))
-            });
+            .filter(|exe| installed(exe));
         let mut install = vec![
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
@@ -54,6 +51,30 @@ impl Places {
             also: home.map(|h| h.join("bin")).into_iter().collect(),
         }
     }
+}
+
+/// Whether `exe` (a real path) is an installed Scrawl rather than a development build: on macOS
+/// the binary inside a `.app`; on Linux any copy outside a cargo build folder (the
+/// `~/.local/lib/scrawl/scrawl` that `scripts/linux/install-local.sh` installs, a package's).
+fn installed(exe: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        !in_cargo_target(exe)
+    } else {
+        exe.ancestors()
+            .any(|p| p.extension().is_some_and(|e| e == "app"))
+    }
+}
+
+/// Inside cargo's `target/` (or a `CARGO_TARGET_DIR`): a folder holding cargo's `CACHEDIR.TAG`,
+/// or a `target` folder beside a `Cargo.toml`.
+fn in_cargo_target(exe: &Path) -> bool {
+    exe.ancestors().skip(1).any(|dir| {
+        dir.join("CACHEDIR.TAG").is_file()
+            || (dir.file_name().is_some_and(|n| n == "target")
+                && dir
+                    .parent()
+                    .is_some_and(|root| root.join("Cargo.toml").is_file()))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +178,9 @@ pub fn install(places: &Places) -> Result<PathBuf> {
         State::Installed { link, .. } => return Ok(link),
         State::Missing { link } | State::Stale { link } => link,
         State::Taken { link } => bail!("{} is another program", tilde(&link)),
+        State::Unavailable if cfg!(target_os = "linux") => {
+            bail!("the command-line tool links to an installed Scrawl, not a development build")
+        }
         State::Unavailable => bail!("the command-line tool works in the installed Scrawl.app"),
         State::Nowhere => bail!("there's no folder Scrawl can write to"),
     };
@@ -414,6 +438,34 @@ mod tests {
                 homebrew: true
             }
         );
+    }
+
+    #[test]
+    fn a_plain_install_counts_and_a_cargo_build_does_not() {
+        let fixture = Sandbox::new("installed");
+        let lib = fixture.0.join("home/.local/lib/scrawl");
+        std::fs::create_dir_all(&lib).unwrap();
+        let exe = lib.join("scrawl");
+        std::fs::write(&exe, b"").unwrap();
+        let repo = fixture.0.join("repo");
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), b"").unwrap();
+        let built = repo.join("target/debug/scrawl");
+        let elsewhere = fixture.0.join("builds/debug");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(fixture.0.join("builds/CACHEDIR.TAG"), b"").unwrap();
+        assert!(in_cargo_target(&built));
+        assert!(in_cargo_target(&elsewhere.join("scrawl")));
+        assert!(!in_cargo_target(&exe));
+        if cfg!(target_os = "linux") {
+            assert!(installed(&exe));
+            assert!(!installed(&built));
+        } else {
+            assert!(!installed(&exe));
+            assert!(installed(&fixture.app("Scrawl.app")));
+        }
+        // This test binary runs from cargo's target folder.
+        assert!(in_cargo_target(&std::env::current_exe().unwrap()));
     }
 
     #[test]

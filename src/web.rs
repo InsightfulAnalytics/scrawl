@@ -347,9 +347,7 @@ pub fn handle(stream: &mut TcpStream, header: &str, expected_token: &str) -> Res
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             anyhow::ensure!(len <= 64 * 1024, "Page context too large");
-            let mut bytes = vec![0_u8; len];
-            stream.read_exact(&mut bytes)?;
-            // Loopback pages only, token or not.
+            // Loopback pages only, token or not: checked from the header, before any body.
             let Some(page_origin) = origin
                 .filter(|o| peer_loopback && is_loopback_origin(o))
                 .and_then(parse_url)
@@ -361,8 +359,11 @@ pub fn handle(stream: &mut TcpStream, header: &str, expected_token: &str) -> Res
                     &serde_json::json!({"ok": false, "error": "only loopback pages send context"}),
                     None,
                 );
+                crate::ingest_http::drain(stream, len);
                 return Ok(true);
             };
+            let bytes =
+                crate::ingest_http::read_body(stream, len, crate::ingest_http::body_deadline(len))?;
             let wanted = crate::handoff::experiment(crate::handoff::AGENT_CONTEXT);
             if wanted && let Ok(post) = serde_json::from_slice::<crate::page::Post>(&bytes) {
                 crate::page::record(&page_origin, post);
@@ -379,9 +380,8 @@ pub fn handle(stream: &mut TcpStream, header: &str, expected_token: &str) -> Res
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             anyhow::ensure!(len <= 16 * 1024, "Registration too large");
-            // Read the body even when refusing, so the answer isn't lost to a reset.
-            let mut bytes = vec![0_u8; len];
-            stream.read_exact(&mut bytes)?;
+            // Access is checked from the header, before any body is read; a refusal drains a
+            // little of the body so the answer isn't lost to a reset.
             if !may_register(origin, peer_loopback, token_ok) {
                 respond_json(
                     stream,
@@ -389,8 +389,11 @@ pub fn handle(stream: &mut TcpStream, header: &str, expected_token: &str) -> Res
                     &serde_json::json!({"ok": false, "error": "only loopback pages may register without the ingest token"}),
                     None,
                 );
+                crate::ingest_http::drain(stream, len);
                 return Ok(true);
             }
+            let bytes =
+                crate::ingest_http::read_body(stream, len, crate::ingest_http::body_deadline(len))?;
             let body: Body = serde_json::from_slice(&bytes).unwrap_or_default();
             match registration_from(body, origin, token_ok) {
                 Ok(reg) if path == "/web/unregister" => {
@@ -652,5 +655,22 @@ mod tests {
                 .lookup("http://localhost:6123/", crate::now_epoch_ms())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn refusals_come_from_the_header_without_waiting_for_a_body() {
+        // A body is declared but never sent: access is refused at once, not after reading it.
+        let started = std::time::Instant::now();
+        let refused = request(
+            "POST /web/register HTTP/1.1\r\nOrigin: https://example.com\r\nContent-Length: 9000\r\n\r\n",
+            "tok",
+        );
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        let context = request(
+            "POST /web/context HTTP/1.1\r\nOrigin: https://example.com\r\nContent-Length: 9000\r\n\r\n",
+            "tok",
+        );
+        assert!(context.starts_with("HTTP/1.1 403"), "{context}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

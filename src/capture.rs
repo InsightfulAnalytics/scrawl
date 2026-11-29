@@ -1503,13 +1503,26 @@ pub fn is_frontmost_terminal() -> bool {
 }
 
 /// Writes all bundle artifacts (`scrawl.json`, `summary.md`, `contact-sheet.png`, `frames/frame-XX.png`)
-/// into a new or specified `.scrawl` bundle directory.
+/// into a new or specified `.scrawl` bundle directory, the manifest last.
+#[cfg(test)]
 pub fn write_bundle_artifacts(
     out_dir: &Path,
     bundle: &crate::model::ScrawlBundle,
     annotated_frames: &[(crate::model::Keyframe, RgbaFrame)],
     contact_sheet: &RgbaFrame,
     summary_md: &str,
+) -> Result<()> {
+    write_bundle_images(out_dir, bundle, annotated_frames, contact_sheet)?;
+    crate::handoff::write_bundle_text(out_dir, bundle, summary_md)
+}
+
+/// Writes a bundle's `contact-sheet.png` and `frames/frame-XX.png`, without the manifest, so a
+/// caller with more files to write can publish `scrawl.json` only once they are all there.
+pub fn write_bundle_images(
+    out_dir: &Path,
+    bundle: &crate::model::ScrawlBundle,
+    annotated_frames: &[(crate::model::Keyframe, RgbaFrame)],
+    contact_sheet: &RgbaFrame,
 ) -> Result<()> {
     std::fs::create_dir_all(out_dir.join("frames"))
         .with_context(|| format!("could not create {}", out_dir.display()))?;
@@ -1535,13 +1548,7 @@ pub fn write_bundle_artifacts(
                 .map_err(|_| anyhow::anyhow!("PNG encoding worker panicked"))??;
         }
         Ok(())
-    })?;
-
-    let manifest_bytes = serde_json::to_vec_pretty(bundle)?;
-    std::fs::write(out_dir.join("scrawl.json"), manifest_bytes)?;
-    std::fs::write(out_dir.join("summary.md"), summary_md.as_bytes())?;
-
-    Ok(())
+    })
 }
 
 #[cfg(test)]

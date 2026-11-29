@@ -71,7 +71,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 use crate::audio::{AudioRecorder, RecordedAudio};
-use crate::capture::{ScreenCaptureSession, discover_target, write_bundle_artifacts};
+use crate::capture::{ScreenCaptureSession, discover_target, write_bundle_images};
 use crate::keyframes::select_keyframes;
 use crate::model::{
     CaptureMode, DeviceInfo, InteractionEvent, Mark, RgbaFrame, SCALE, ScrawlBundle, Shape, Stroke,
@@ -1109,6 +1109,30 @@ fn mark_transcript_pending(bundle_dir: &Path, bundle: &ScrawlBundle) {
     }
 }
 
+/// A rendered bundle's images: the cropped frames and contact sheet, and beside them (on another
+/// thread) the full frames and full contact sheet when it was cropped. Fails if any of them
+/// fails, after both writers have finished; the caller writes the manifest only after this.
+fn write_rendered_images(
+    bundle_dir: &Path,
+    bundle: &ScrawlBundle,
+    annotated: &[(model::Keyframe, RgbaFrame)],
+    contact_sheet: &RgbaFrame,
+    full: Option<(&model::AutocropInfo, &[(model::Keyframe, RgbaFrame)], &RgbaFrame)>,
+) -> Result<()> {
+    std::thread::scope(|scope| -> Result<()> {
+        let full_write = full.map(|(info, frames, sheet)| {
+            scope.spawn(move || autocrop::write_full_frames(bundle_dir, info, frames, sheet))
+        });
+        let images = write_bundle_images(bundle_dir, bundle, annotated, contact_sheet);
+        let full = full_write.map_or(Ok(()), |handle| {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Full-frame writer panicked"))?
+        });
+        images.and(full)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_bundle_from_parts(
     bundle_dir: &Path,
@@ -1339,9 +1363,6 @@ pub fn build_bundle_from_parts(
                     std::fs::write(full_dir.join(name), bytes)?;
                 }
             }
-            let manifest_bytes = serde_json::to_vec_pretty(&bundle)?;
-            std::fs::write(bundle_dir.join("scrawl.json"), manifest_bytes)?;
-            std::fs::write(bundle_dir.join("summary.md"), summary.as_bytes())?;
         }
         BundleOutput::Rendered {
             annotated,
@@ -1349,23 +1370,16 @@ pub fn build_bundle_from_parts(
             full_sheet,
             contact_sheet,
         } => {
-            std::thread::scope(|scope| -> Result<()> {
-                let full_write = match (&cropped, &full_sheet) {
-                    (Some((info, full)), Some(sheet)) => Some(
-                        scope.spawn(|| autocrop::write_full_frames(bundle_dir, info, full, sheet)),
-                    ),
-                    _ => None,
-                };
-                write_bundle_artifacts(bundle_dir, &bundle, &annotated, &contact_sheet, &summary)?;
-                if let Some(handle) = full_write {
-                    handle
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("Full-frame writer panicked"))??;
-                }
-                Ok(())
-            })?;
+            let full = cropped
+                .as_ref()
+                .zip(full_sheet.as_ref())
+                .map(|((info, full), sheet)| (info, full.as_slice(), sheet));
+            write_rendered_images(bundle_dir, &bundle, &annotated, &contact_sheet, full)?;
         }
     }
+    // Last, once every file it names is written: `scrawl.json` is what marks a bundle finished
+    // (`latest` skips a folder without one), so a failed write above leaves none.
+    handoff::write_bundle_text(bundle_dir, &bundle, &summary)?;
 
     let finished = std::time::Instant::now();
     let select_ms = (select_only_at - started).as_millis() as u64;
@@ -2505,6 +2519,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::write_bundle_artifacts;
 
     #[test]
     fn artifact_failures_do_not_publish_a_manifest() {
@@ -2536,6 +2551,34 @@ mod tests {
         write_bundle_artifacts(&empty_frames, &bundle, &[], &frame, "summary").unwrap();
         assert!(empty_frames.join("scrawl.json").exists());
         assert!(empty_frames.join("contact-sheet.png").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_frame_failure_fails_the_images_so_no_manifest_follows() {
+        let root = std::env::temp_dir().join(make_bundle_id());
+        let (_, bundle, _) = generate_demo_bundle(Some(root.join("demo.scrawl"))).unwrap();
+        let frame = RgbaFrame::new(0, 1, 1, vec![20, 30, 40, 255]);
+        let key = bundle.keyframes[0].clone();
+        let info = model::AutocropInfo {
+            full_frames: "frames-full".into(),
+            full_contact_sheet: "contact-sheet-full.png".into(),
+            ..Default::default()
+        };
+        let frames = [(key, frame.clone())];
+        let dir = root.join("full-failure.scrawl");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the full frames' folder goes: that writer fails, the cropped one doesn't.
+        std::fs::write(dir.join("frames-full"), b"").unwrap();
+        let full = Some((&info, frames.as_slice(), &frame));
+        assert!(write_rendered_images(&dir, &bundle, &frames, &frame, full).is_err());
+        assert!(!dir.join("scrawl.json").exists());
+
+        let dir = root.join("full-ok.scrawl");
+        write_rendered_images(&dir, &bundle, &frames, &frame, full).unwrap();
+        let name = Path::new(&frames[0].0.file).file_name().unwrap();
+        assert!(dir.join("frames-full").join(name).is_file());
+        assert!(dir.join("contact-sheet-full.png").is_file());
         std::fs::remove_dir_all(root).unwrap();
     }
 
