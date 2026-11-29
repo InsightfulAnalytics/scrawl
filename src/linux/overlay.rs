@@ -50,11 +50,8 @@ impl InkOverlay {
         };
         let placement = Arc::new(Mutex::new(Placement { rect, scale }));
         let view_placement = Arc::clone(&placement);
-        // KWin 5's XWayland overlay intercepts native Wayland clicks even with an empty
-        // X input shape. Keep it mapped only while drawing, so the sharing dialog and the
-        // app underneath stay usable. The bundle still contains the complete ink.
         let hide_between_strokes =
-            super::kde() && super::wayland_session() && telemetry.active.load(Ordering::Acquire);
+            hides_between_strokes() && telemetry.active.load(Ordering::Acquire);
         let handle = cx
             .open_window(
                 WindowOptions {
@@ -91,6 +88,22 @@ impl InkOverlay {
 
     pub fn window_number(&self) -> u32 {
         self.id
+    }
+
+    /// A recording starts on the overlay the picker opened: hide it between strokes from now
+    /// on where the desktop needs that (`hides_between_strokes`).
+    pub fn recording_started(&self) {
+        if hides_between_strokes() && !HIDE_BETWEEN_STROKES.swap(true, Ordering::AcqRel) {
+            x11::set_visible(self.id, false);
+        }
+    }
+
+    /// The picker takes the overlay back (Window or Area chosen while recording): it shows the
+    /// highlight all the time again.
+    pub fn selection_started(&self) {
+        if HIDE_BETWEEN_STROKES.swap(false, Ordering::AcqRel) {
+            x11::set_visible(self.id, true);
+        }
     }
 
     /// The display it covers, global pixels.
@@ -131,6 +144,14 @@ impl Drop for InkOverlay {
         let _ = OVERLAY.compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Acquire);
         x11::request_close(self.id);
     }
+}
+
+/// Whether the overlay must be unmapped while no stroke is drawn, as on these desktops an
+/// overlay over the display takes its clicks even with an empty X input shape: KWin 5's
+/// XWayland, and Hyprland, which hit-tests an override-redirect window by its rect and hands
+/// the pointer over it to the focused window. The bundle still holds all the ink.
+fn hides_between_strokes() -> bool {
+    super::wayland_session() && (super::kde() || super::session() == super::Session::Hyprland)
 }
 
 /// Lets the overlay take the pointer (`true`), so XWayland reports where it is, or lets every

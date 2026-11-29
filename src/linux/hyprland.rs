@@ -472,6 +472,47 @@ fn follow_events() -> Result<()> {
             {
                 scrawl_log(format!("hyprland: rebinding after a reload: {error:#}"));
             }
+            drop(binds);
+            if RULES_DECLARED.load(std::sync::atomic::Ordering::Acquire)
+                && let Err(error) = eval(WINDOW_RULES_LUA)
+            {
+                scrawl_log(format!("hyprland: window rules after a reload: {error:#}"));
+            }
+        }
+    }
+}
+
+// MARK: Scrawl's floating windows
+
+/// The title of the recording pill's X window, which `WINDOW_RULES_LUA` matches.
+pub const PILL_TITLE: &str = "Scrawl pill";
+
+/// Hyprland hit-tests an override-redirect X window by its rect, ignoring its input shape. One
+/// typed as a notification (as GPUI types its pop-ups) gets no pointer at all: Hyprland hands
+/// the pointer to the focused window instead, so the pill's buttons took no clicks. The pill is
+/// retyped as a normal window, which Hyprland would focus when it maps and whenever the pointer
+/// crosses it (`follow_mouse`); these rules stop both, so it takes clicks and never the
+/// keyboard from the app being recorded.
+const WINDOW_RULES_LUA: &str = r#"hl.window_rule({ name = "scrawl-pill", match = { class = "^(scrawl|Scrawl)$", title = "^Scrawl pill$" }, no_initial_focus = true, no_follow_mouse = true })"#;
+
+static RULES_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Declares Scrawl's window rules once (and again after each config reload, which drops them).
+/// Returns whether they're in place.
+pub fn ensure_window_rules() -> bool {
+    use std::sync::atomic::Ordering;
+    if RULES_DECLARED.load(Ordering::Acquire) {
+        return true;
+    }
+    match eval(WINDOW_RULES_LUA) {
+        Ok(()) => {
+            RULES_DECLARED.store(true, Ordering::Release);
+            watch_reloads();
+            true
+        }
+        Err(error) => {
+            scrawl_log(format!("hyprland: window rules: {error:#}"));
+            false
         }
     }
 }

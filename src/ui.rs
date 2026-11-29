@@ -1355,6 +1355,10 @@ impl ScrawlCoordinator {
         // Window and Area: the chips stay up while the capsule morphs into the picker.
         // The recording's overlay becomes the picker's (moved if the picker opens on another
         // display), so the border never swaps windows (as the picker → recording path does).
+        #[cfg(target_os = "linux")]
+        if let Some(ref overlay) = overlay {
+            overlay.selection_started();
+        }
         self.picker_metal_overlay = overlay;
         self.open_picker(Some(mode), cx);
         if self.is_selecting() && chips_shown && !self.reduced_motion {
@@ -2554,6 +2558,8 @@ impl ScrawlCoordinator {
         }
         let metal_overlay = self.picker_metal_overlay.take().map(|mut overlay| {
             overlay.move_to(target_rect);
+            #[cfg(target_os = "linux")]
+            overlay.recording_started();
             overlay
         });
         let metal_overlay = metal_overlay.or_else(|| {

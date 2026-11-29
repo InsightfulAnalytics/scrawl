@@ -43,6 +43,7 @@ the `linux` facade (`foreground_window`, `top_level_windows`, `cursor_position`,
 | Clipboard | `wl-copy`, set on the Wayland side, since most apps there are native |
 | Paste | Hyprland types it: `send_key_state` down then up, `CTRL SHIFT` for windows Omarchy tags `terminal`, as Omarchy's universal paste does |
 | Clicks, keys, ⇧ ink | The input devices, as on any Wayland session (`input` group) |
+| Scrawl's windows | Hyprland hit-tests an override-redirect X window by its rect (the X input shape is ignored) and hands the pointer over a notification-typed one (GPUI's pop-ups) to the focused window. So the pill is retyped `_NET_WM_WINDOW_TYPE_NORMAL` and titled `Scrawl pill`, with a window rule (`no_initial_focus`, `no_follow_mouse`, declared over `eval` and again after a reload) so it takes clicks but never the keyboard; and the ink overlay is unmapped between strokes, as on KDE, else every click on the recorded display went to the focused window |
 
 **Two coordinate spaces.** Hyprland's layout and XWayland's root window place outputs
 differently: with a 2560×1080 display at layout (0, 180) and a 2560×1440 one at (2560, 0),
@@ -56,7 +57,7 @@ is multiplied by its RandR size over its layout size. Scaled outputs are still u
 
 Wayland tells no app where the pointer is over another app's window. Scrawl reads buttons and keys from the input devices. In onboarding or Settings › Permissions, **Copy command** copies `sudo usermod -aG input "$USER"`. Run it in a terminal, then log out and back in. Scrawl checks whether it can open actual keyboard/mouse devices, rather than trusting group membership; it retries devices when access changes. This is the **Input devices** row (the Accessibility row on macOS).
 
-While ⇧ is held, the ink overlay takes the pointer (`linux::overlay::take_pointer`), so XWayland reports where it is and the ink follows it; a click while ⇧ is held lands on the overlay, not the app. On KDE Wayland, Scrawl hides the recording overlay between strokes because KWin 5 otherwise blocks clicks into native apps even with an empty X input shape. Ink remains in the bundle, but disappears from the desktop when ⇧ is released.
+While ⇧ is held, the ink overlay takes the pointer (`linux::overlay::take_pointer`), so XWayland reports where it is and the ink follows it; a click while ⇧ is held lands on the overlay, not the app. On KDE Wayland and Hyprland, Scrawl hides the recording overlay between strokes because KWin 5 and Hyprland otherwise block clicks into the apps below even with an empty X input shape. Ink remains in the bundle, but disappears from the desktop when ⇧ is released.
 
 A click's position is right over X11 apps and with an absolute pointing device. With a mouse or touchpad over a Wayland app, XWayland still has the pointer where it last saw it, so the click's position is stale: the keyframe is cut at the right moment, but its ripple can be in the wrong place. A GNOME Shell extension that reports the pointer would close this gap (see the PR's open questions).
 

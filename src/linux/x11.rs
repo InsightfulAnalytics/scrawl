@@ -807,6 +807,34 @@ pub fn set_class(id: u32) {
     }
 }
 
+/// Sets a window's title (`WM_NAME` and `_NET_WM_NAME`), for a compositor's window rules.
+pub fn set_title(id: u32, title: &str) {
+    if let Some(x) = x() {
+        let utf8 = x.atom("UTF8_STRING");
+        for property in [AtomEnum::WM_NAME.into(), x.atom("_NET_WM_NAME")] {
+            let _ =
+                x.conn
+                    .change_property8(PropMode::REPLACE, id, property, utf8, title.as_bytes());
+        }
+        x.flush();
+    }
+}
+
+/// Sets a window's `_NET_WM_WINDOW_TYPE` (`_NET_WM_WINDOW_TYPE_NORMAL`, …). GPUI marks its
+/// pop-ups as notifications.
+pub fn set_window_type(id: u32, kind: &'static str) {
+    if let Some(x) = x() {
+        let _ = x.conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            x.atom("_NET_WM_WINDOW_TYPE"),
+            AtomEnum::ATOM,
+            &[x.atom(kind)],
+        );
+        x.flush();
+    }
+}
+
 /// Sets a window's icon (`_NET_WM_ICON`: width, height, then ARGB pixels, for each size).
 pub fn set_icon(id: u32, data: &[u32]) {
     if let Some(x) = x() {
