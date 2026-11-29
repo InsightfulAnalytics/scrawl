@@ -24,6 +24,18 @@ use crate::ink_view::{OverlayView, Placement};
 /// The open overlay's window, for `take_pointer`.
 static OVERLAY: AtomicU32 = AtomicU32::new(0);
 static HIDE_BETWEEN_STROKES: AtomicBool = AtomicBool::new(false);
+/// Where the open overlay belongs (global pixels), to put it back there each time it's shown.
+static OVERLAY_RECT: Mutex<[f64; 4]> = Mutex::new([0.0; 4]);
+
+/// Maps the overlay at its place: whatever moved it since `x11::float` placed it (on Hyprland
+/// it was once found over the other display), it shows where the ink is drawn.
+fn show(id: u32) {
+    let rect = *OVERLAY_RECT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    x11::place(id, rect);
+    x11::set_visible(id, true);
+}
 
 /// The overlay for one display. Dropping it closes the window.
 pub struct InkOverlay {
@@ -82,6 +94,9 @@ impl InkOverlay {
         if hide_between_strokes {
             x11::set_visible(id, false);
         }
+        *OVERLAY_RECT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rect;
         OVERLAY.store(id, Ordering::Release);
         Ok(Self { id, placement })
     }
@@ -102,7 +117,7 @@ impl InkOverlay {
     /// highlight all the time again.
     pub fn selection_started(&self) {
         if HIDE_BETWEEN_STROKES.swap(false, Ordering::AcqRel) {
-            x11::set_visible(self.id, true);
+            show(self.id);
         }
     }
 
@@ -134,6 +149,9 @@ impl InkOverlay {
                 scale: monitor.scale as f32,
             };
         }
+        *OVERLAY_RECT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = monitor.rect;
         x11::place(self.id, monitor.rect);
         true
     }
@@ -159,7 +177,11 @@ fn hides_between_strokes() -> bool {
 pub fn show_while_drawing(show: bool) {
     let id = OVERLAY.load(Ordering::Acquire);
     if id != 0 && HIDE_BETWEEN_STROKES.load(Ordering::Acquire) {
-        x11::set_visible(id, show);
+        if show {
+            self::show(id);
+        } else {
+            x11::set_visible(id, false);
+        }
     }
 }
 
@@ -170,7 +192,11 @@ pub fn take_pointer(take: bool) {
     if id != 0 {
         x11::set_click_through(id, !take);
         if HIDE_BETWEEN_STROKES.load(Ordering::Acquire) {
-            x11::set_visible(id, take);
+            if take {
+                show(id);
+            } else {
+                x11::set_visible(id, false);
+            }
         }
     }
 }
