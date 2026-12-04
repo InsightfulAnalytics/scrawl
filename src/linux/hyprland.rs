@@ -589,8 +589,10 @@ pub const PILL_TITLE: &str = "Scrawl pill";
 /// the pointer to the focused window instead, so the pill's buttons took no clicks. The pill is
 /// retyped as a normal window, which Hyprland would focus when it maps and whenever the pointer
 /// crosses it (`follow_mouse`); these rules stop both, so it takes clicks and never the
-/// keyboard from the app being recorded.
-const WINDOW_RULES_LUA: &str = r#"hl.window_rule({ name = "scrawl-pill", match = { class = "^(scrawl|Scrawl)$", title = "^Scrawl pill$" }, no_initial_focus = true, no_follow_mouse = true })"#;
+/// keyboard from the app being recorded. A managed window also belongs to one workspace (the
+/// one its display showed when it first mapped), so the pill stayed out of sight on every
+/// other: `pin` shows it on whichever workspace its display shows.
+const WINDOW_RULES_LUA: &str = r#"hl.window_rule({ name = "scrawl-pill", match = { class = "^(scrawl|Scrawl)$", title = "^Scrawl pill$" }, no_initial_focus = true, no_follow_mouse = true, pin = true })"#;
 
 static RULES_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
