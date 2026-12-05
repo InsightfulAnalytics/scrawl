@@ -225,7 +225,7 @@ impl gpui::Render for KeepAlive {
 }
 
 /// GPUI on Linux quits when its last window closes, and Scrawl lives in the tray with no window
-/// most of the time: an unmanaged 1 px window off the screen keeps it running.
+/// most of the time: an unmanaged window that is never shown keeps it running.
 pub(super) fn keep_alive(cx: &mut App) {
     let _ = cx.open_window(
         gpui::WindowOptions {
@@ -243,10 +243,14 @@ pub(super) fn keep_alive(cx: &mut App) {
             ..Default::default()
         },
         |window, cx| {
-            // GPUI maps every window; this one is taken off the screen and out of the taskbar.
+            // GPUI maps every window. `float` waits for the window manager to take this one, makes
+            // it override-redirect and maps it again; then it is unmapped for good. Mapped, the X
+            // server clamps it to a 20x21 box on screen, which Hyprland lists as a classless
+            // client (an empty app icon in workspace bars) and hit-tests by its rect.
             if let Some(id) = x11::window_id(window) {
                 x11::float(id, [-100.0, -100.0, 1.0, 1.0]);
                 x11::set_click_through(id, true);
+                x11::set_visible(id, false);
             }
             gpui::AppContext::new(cx, |_| KeepAlive)
         },
